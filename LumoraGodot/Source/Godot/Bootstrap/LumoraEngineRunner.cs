@@ -1,4 +1,4 @@
-// Copyright (c) 2026 LUMORAVR LTD. All rights reserved.
+﻿// Copyright (c) 2026 LUMORAVR LTD. All rights reserved.
 // Licensed under the LumoraVR Source Available License. See LICENSE in the project root.
 
 using System;
@@ -2197,6 +2197,7 @@ public partial class LumoraEngineRunner : Node
 			SendDebugNetwork(delta);
 		}
 
+<<<<<<< Updated upstream
 		_headOutput?.UpdatePositioning(_engine);
 		// your tracked parts as this frame left them, the latch moves them on from here every view frame
 		// the origin, what rides with you and the latch bases all go over to this frame here in one step, nothing
@@ -2207,6 +2208,21 @@ public partial class LumoraEngineRunner : Node
 		_chatOverlay?.Tick(_engine);
 		_loadingOverlay?.Tick(_engine);
 		_noticeOverlay?.Tick(_engine);
+=======
+        Lumora.Godot.Hooks.LightHook.AdvanceLightFades(delta);
+        _headOutput?.UpdatePositioning(_engine);
+        // your tracked parts as this frame left them, the latch moves them on from here every view frame
+        // the origin, what rides with you and the latch bases all go over to this frame here in one step, nothing
+        // draws between them or the dash and the menu part from the view -xlinka
+        Lumora.Godot.Hooks.ViewBlend.Landed();
+        Lumora.Godot.Hooks.ViewLatch.Capture(_engine, _xrOrigin ??= GetNodeOrNull<Node3D>("%XROrigin3D"));
+        _dashOverlay?.Tick(_engine);
+        _chatOverlay?.Tick(_engine);
+        _loadingOverlay?.Tick(_engine);
+        _noticeOverlay?.Tick(_engine);
+        ViewportReadings.FollowCamera(_headOutput?.ActiveCamera, telemetry, Lumora.Core.EngineSettings.ReduceFlashing || Lumora.Core.EngineSettings.ColourVision != Lumora.Core.EngineSettings.ColourVisionMode.Off || Lumora.Core.EngineSettings.ColourBrightness != 1f || Lumora.Core.EngineSettings.ColourContrast != 1f || Lumora.Core.EngineSettings.ColourSaturation != 1f || Lumora.Core.EngineSettings.ColourGamma != 1f || Lumora.Core.EngineSettings.ColourWarmth != 0f || Lumora.Core.EngineSettings.RedGain != 1f || Lumora.Core.EngineSettings.GreenGain != 1f || Lumora.Core.EngineSettings.BlueGain != 1f);
+        _soundArrows.Tick(_headOutput?.ActiveCamera, _engine?.WorldManager?.FocusedWorld?.Audio);
+>>>>>>> Stashed changes
 #if GODOT_PC
 		if (ShouldUseSteam())
 			SteamDeckBridge.Tick(_inputInterface, GetViewport());
@@ -3398,3 +3414,4 @@ public partial class LumoraEngineRunner : Node
 #endif
 	}
 }
+

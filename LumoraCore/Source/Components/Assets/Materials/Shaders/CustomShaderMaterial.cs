@@ -194,6 +194,32 @@ public sealed class CustomShaderMaterial : MaterialProvider, ICustomInspectorUI
         Passes.ElementsRemoving += OnPassesRemoving;
     }
 
+<<<<<<< Updated upstream
+=======
+    // Uploaded shaders can pulse from time, audio, textures or live parameters. A fixed local
+    // material covers all four without rewriting the source or its synced list of uniforms.
+    private static bool UseStaticSurface => EngineSettings.ReduceFlashing && EngineSettings.StaticCustomMaterials;
+    private bool _lastStaticSurface;
+
+    public override void OnStart()
+    {
+        base.OnStart();
+        _lastStaticSurface = UseStaticSurface;
+        EngineSettings.Changed += OnAccessibilityChanged;
+    }
+
+    private void OnAccessibilityChanged()
+    {
+        bool enabled = UseStaticSurface;
+        if (_lastStaticSurface == enabled || IsDestroyed) return;
+        _lastStaticSurface = enabled;
+        World?.RunSynchronously(() =>
+        {
+            if (!IsDestroyed) ForceUpdate();
+        });
+    }
+
+>>>>>>> Stashed changes
     protected override void UpdateMaterial(MaterialAsset asset)
     {
         _isUpdatingMaterial = true;
@@ -204,6 +230,13 @@ public sealed class CustomShaderMaterial : MaterialProvider, ICustomInspectorUI
             asset.SetFloat("RenderQueue", RenderQueue.Value);
 
             var shaderPath = ShaderPath.Value;
+<<<<<<< Updated upstream
+=======
+            bool suppress = UseStaticSurface;
+            // Keep the main shader as the first pass so the material retains its authored appearance.
+            // Accessibility filtering is handled by the scene pass. Only additional passes are suppressed.
+
+>>>>>>> Stashed changes
             if (!string.IsNullOrWhiteSpace(shaderPath))
             {
                 asset.SetCustomShader(shaderPath);
@@ -242,7 +275,13 @@ public sealed class CustomShaderMaterial : MaterialProvider, ICustomInspectorUI
             // before the values so a pass made now gets every one of them
             asset.SetCustomPassSources(_passSources);
 
+<<<<<<< Updated upstream
             ApplyParameters(asset);
+=======
+            // Engine shaders loaded by path still need their parameters, including UI textures.
+            if (true)
+                ApplyParameters(asset);
+>>>>>>> Stashed changes
         }
         finally
         {
@@ -1108,4 +1147,6 @@ public sealed class CustomShaderMaterial : MaterialProvider, ICustomInspectorUI
         base.OnDestroy();
     }
 }
+
+
 

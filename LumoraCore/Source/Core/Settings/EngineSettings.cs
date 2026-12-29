@@ -1304,6 +1304,125 @@ public static class EngineSettings
     }
 
     // degrees per snap. small = smoother but more flicks, large = the comfort option
+<<<<<<< Updated upstream
+=======
+    public enum ColourVisionMode { Off, Protanopia, Deuteranopia, Tritanopia, Greyscale }
+
+    private static ColourVisionMode _colourVision = ColourVisionMode.Off;
+    public static ColourVisionMode ColourVision
+    {
+        get => _colourVision;
+        set => SetEnum(ref _colourVision, value);
+    }
+
+    private static float _colourStrength = 1f;
+    public static float ColourStrength
+    {
+        get => _colourStrength;
+        set => SetValue(ref _colourStrength, SettingsCatalog.ColourStrength.Clamp(value));
+    }
+
+
+    private static float _colourBrightness = 1f;
+    public static float ColourBrightness
+    {
+        get => _colourBrightness;
+        set => SetValue(ref _colourBrightness, SettingsCatalog.ColourBrightness.Clamp(value));
+    }
+
+    private static float _colourContrast = 1f;
+    public static float ColourContrast
+    {
+        get => _colourContrast;
+        set => SetValue(ref _colourContrast, SettingsCatalog.ColourContrast.Clamp(value));
+    }
+
+    private static float _colourSaturation = 1f;
+    public static float ColourSaturation
+    {
+        get => _colourSaturation;
+        set => SetValue(ref _colourSaturation, SettingsCatalog.ColourSaturation.Clamp(value));
+    }
+
+    private static float _colourGamma = 1f;
+    public static float ColourGamma
+    {
+        get => _colourGamma;
+        set => SetValue(ref _colourGamma, SettingsCatalog.ColourGamma.Clamp(value));
+    }
+
+    private static float _colourWarmth = 0f;
+    public static float ColourWarmth
+    {
+        get => _colourWarmth;
+        set => SetValue(ref _colourWarmth, SettingsCatalog.ColourWarmth.Clamp(value));
+    }
+
+    private static float _colourHue = 0f;
+    public static float ColourHue
+    {
+        get => _colourHue;
+        set => SetValue(ref _colourHue, SettingsCatalog.ColourHue.Clamp(value));
+    }
+
+    private static float _redGain = 1f;
+    public static float RedGain
+    {
+        get => _redGain;
+        set => SetValue(ref _redGain, SettingsCatalog.RedGain.Clamp(value));
+    }
+
+    private static float _greenGain = 1f;
+    public static float GreenGain
+    {
+        get => _greenGain;
+        set => SetValue(ref _greenGain, SettingsCatalog.GreenGain.Clamp(value));
+    }
+
+    private static float _blueGain = 1f;
+    public static float BlueGain
+    {
+        get => _blueGain;
+        set => SetValue(ref _blueGain, SettingsCatalog.BlueGain.Clamp(value));
+    }
+
+    public static void ResetAccessibilityColours() => ApplyBatch(() =>
+    {
+        ColourVision = ColourVisionMode.Off;
+        ColourStrength = 1f;
+        ColourBrightness = 1f;
+        ColourContrast = 1f;
+        ColourSaturation = 1f;
+        ColourGamma = 1f;
+        ColourWarmth = 0f;
+        ColourHue = 0f;
+        RedGain = 1f;
+        GreenGain = 1f;
+        BlueGain = 1f;
+    });
+
+    private static float _textScale = 1f;
+    public static float TextScale
+    {
+        get => _textScale;
+        set => SetValue(ref _textScale, SettingsCatalog.TextScale.Clamp(value));
+    }
+
+    private static float _cursorScale = 1f;
+    public static float CursorScale
+    {
+        get => _cursorScale;
+        set => SetValue(ref _cursorScale, SettingsCatalog.CursorScale.Clamp(value));
+    }
+
+    private static float _audioBalance = 0f;
+    public static float AudioBalance
+    {
+        get => _audioBalance;
+        set => SetValue(ref _audioBalance, SettingsCatalog.AudioBalance.Clamp(value));
+    }
+
+>>>>>>> Stashed changes
     private static float _snapTurnAngle = 45f;
     public static float SnapTurnAngle
     {
@@ -2123,6 +2242,23 @@ public static class EngineSettings
     private const string KeyHeadsetAntiAliasing = "Engine.Video.HeadsetAntiAliasing";
     private const string KeyFoveatedRendering = "Engine.Video.FoveatedRendering";
     private const string KeyTurnMode = "Engine.Comfort.TurnMode";
+<<<<<<< Updated upstream
+=======
+    private const string KeyColourVision = "Engine.Accessibility.ColourVision";
+    private const string KeyColourStrength = "Engine.Accessibility.ColourStrength";
+    private const string KeyColourBrightness = "Engine.Accessibility.ColourBrightness";
+    private const string KeyColourContrast = "Engine.Accessibility.ColourContrast";
+    private const string KeyColourSaturation = "Engine.Accessibility.ColourSaturation";
+    private const string KeyColourGamma = "Engine.Accessibility.ColourGamma";
+    private const string KeyColourWarmth = "Engine.Accessibility.ColourWarmth";
+    private const string KeyColourHue = "Engine.Accessibility.ColourHue";
+    private const string KeyRedGain = "Engine.Accessibility.RedGain";
+    private const string KeyGreenGain = "Engine.Accessibility.GreenGain";
+    private const string KeyBlueGain = "Engine.Accessibility.BlueGain";
+    private const string KeyTextScale = "Engine.Accessibility.TextScale";
+    private const string KeyCursorScale = "Engine.Accessibility.CursorScale";
+    private const string KeyAudioBalance = "Engine.Accessibility.AudioBalance";
+>>>>>>> Stashed changes
     private const string KeySnapTurnAngle = "Engine.Comfort.SnapTurnAngle";
     private const string KeySmoothTurnSpeed = "Engine.Comfort.SmoothTurnSpeed";
     private const string KeyFreeHandTankControls = "Engine.Comfort.FreeHandTankControls";
@@ -2263,7 +2399,14 @@ public static class EngineSettings
         KeyVideoMaxHeight, KeyCreateCloudVariablesOnImport,
         KeyDesktopFollowCursor, KeyDesktopBrightness, KeyScreenShareQuality,
         KeyViewZoom, KeyViewZoomMin, KeyViewZoomMax, KeyViewZoomToggles, KeyViewZoomKeeps, KeyFreeLookToggles,
+<<<<<<< Updated upstream
         KeyTurnMode, KeySnapTurnAngle, KeySmoothTurnSpeed, KeyFreeHandTankControls, KeyStillWithBothHandsBusy, KeyMovementDirection, KeyHandGrabMode, KeyHandPosesOnItems, KeyPhysicsGrab,
+=======
+        KeyColourVision, KeyColourStrength, KeyColourBrightness,
+        KeyColourContrast, KeyColourSaturation, KeyColourGamma, KeyColourWarmth,
+        KeyColourHue, KeyRedGain, KeyGreenGain, KeyBlueGain,
+        KeyTurnMode, KeyTextScale, KeyCursorScale, KeyAudioBalance, KeyReduceFlashing, KeyStaticCustomMaterials, KeyVoiceSoundArrows, KeyWorldSoundArrows, KeyMonoAudio, KeySnapTurnAngle, KeySmoothTurnSpeed, KeyFreeHandTankControls, KeyStillWithBothHandsBusy, KeyMovementDirection, KeyHandGrabMode, KeyHandPosesOnItems, KeyPhysicsGrab,
+>>>>>>> Stashed changes
         KeyReticleStyle, KeyGizmoControls, KeyReticleSize, KeyReticleThickness,
         KeyHotbarPosition, KeyHotbarAlign, KeyHotbarSpacing,
         KeyImperialUnits, KeyTooltips, KeyTooltipDelay, KeyScrollSpeed, KeyDashDistance, KeyDashHeight, KeyDashSize, KeyDashTilt, KeyDashPitch,
@@ -2573,6 +2716,23 @@ public static class EngineSettings
             _headsetAntiAliasing = SnapAntiAliasing(Settings.ReadValue(KeyHeadsetAntiAliasing, _headsetAntiAliasing));
             _foveatedRendering = System.Math.Clamp(Settings.ReadValue(KeyFoveatedRendering, _foveatedRendering), 0, 3);
             _turnMode = ReadEnum(KeyTurnMode, _turnMode);
+<<<<<<< Updated upstream
+=======
+            _colourVision = ReadEnum(KeyColourVision, _colourVision);
+            _colourStrength = SettingsCatalog.ColourStrength.Clamp(Settings.ReadValue(KeyColourStrength, _colourStrength));
+            _colourBrightness = SettingsCatalog.ColourBrightness.Clamp(Settings.ReadValue(KeyColourBrightness, _colourBrightness));
+            _colourContrast = SettingsCatalog.ColourContrast.Clamp(Settings.ReadValue(KeyColourContrast, _colourContrast));
+            _colourSaturation = SettingsCatalog.ColourSaturation.Clamp(Settings.ReadValue(KeyColourSaturation, _colourSaturation));
+            _colourGamma = SettingsCatalog.ColourGamma.Clamp(Settings.ReadValue(KeyColourGamma, _colourGamma));
+            _colourWarmth = SettingsCatalog.ColourWarmth.Clamp(Settings.ReadValue(KeyColourWarmth, _colourWarmth));
+            _colourHue = SettingsCatalog.ColourHue.Clamp(Settings.ReadValue(KeyColourHue, _colourHue));
+            _redGain = SettingsCatalog.RedGain.Clamp(Settings.ReadValue(KeyRedGain, _redGain));
+            _greenGain = SettingsCatalog.GreenGain.Clamp(Settings.ReadValue(KeyGreenGain, _greenGain));
+            _blueGain = SettingsCatalog.BlueGain.Clamp(Settings.ReadValue(KeyBlueGain, _blueGain));
+            _textScale = SettingsCatalog.TextScale.Clamp(Settings.ReadValue(KeyTextScale, _textScale));
+            _cursorScale = SettingsCatalog.CursorScale.Clamp(Settings.ReadValue(KeyCursorScale, _cursorScale));
+            _audioBalance = SettingsCatalog.AudioBalance.Clamp(Settings.ReadValue(KeyAudioBalance, _audioBalance));
+>>>>>>> Stashed changes
             _snapTurnAngle = SettingsCatalog.SnapTurnAngle.Clamp(Settings.ReadValue(KeySnapTurnAngle, _snapTurnAngle));
             _smoothTurnSpeed = SettingsCatalog.SmoothTurnSpeed.Clamp(Settings.ReadValue(KeySmoothTurnSpeed, _smoothTurnSpeed));
             _freeHandTankControls = Settings.ReadValue(KeyFreeHandTankControls, _freeHandTankControls);
@@ -2854,6 +3014,23 @@ public static class EngineSettings
         yield return (KeyHeadsetAntiAliasing, Text(_headsetAntiAliasing));
         yield return (KeyFoveatedRendering, Text(_foveatedRendering));
         yield return (KeyTurnMode, _turnMode.ToString());
+<<<<<<< Updated upstream
+=======
+        yield return (KeyColourVision, _colourVision.ToString());
+        yield return (KeyColourStrength, Text(_colourStrength));
+        yield return (KeyColourBrightness, Text(_colourBrightness));
+        yield return (KeyColourContrast, Text(_colourContrast));
+        yield return (KeyColourSaturation, Text(_colourSaturation));
+        yield return (KeyColourGamma, Text(_colourGamma));
+        yield return (KeyColourWarmth, Text(_colourWarmth));
+        yield return (KeyColourHue, Text(_colourHue));
+        yield return (KeyRedGain, Text(_redGain));
+        yield return (KeyGreenGain, Text(_greenGain));
+        yield return (KeyBlueGain, Text(_blueGain));
+        yield return (KeyTextScale, Text(_textScale));
+        yield return (KeyCursorScale, Text(_cursorScale));
+        yield return (KeyAudioBalance, Text(_audioBalance));
+>>>>>>> Stashed changes
         yield return (KeySnapTurnAngle, Text(_snapTurnAngle));
         yield return (KeySmoothTurnSpeed, Text(_smoothTurnSpeed));
         yield return (KeyFreeHandTankControls, Text(_freeHandTankControls));
@@ -2950,3 +3127,5 @@ public static class EngineSettings
         MarkChanged();
     }
 }
+
+
