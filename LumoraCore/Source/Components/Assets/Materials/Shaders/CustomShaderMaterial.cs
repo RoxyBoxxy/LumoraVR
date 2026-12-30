@@ -194,16 +194,6 @@ public sealed class CustomShaderMaterial : MaterialProvider, ICustomInspectorUI
         Passes.ElementsRemoving += OnPassesRemoving;
     }
 
-    // Uploaded shaders can pulse from time, audio, textures or live parameters. A fixed local
-    // material covers all four without rewriting the source or its synced list of uniforms.
-    private const string StaticSurface = """
-        shader_type spatial;
-        render_mode unshaded, fog_disabled;
-        void fragment() {
-            ALBEDO = vec3(0.08);
-        }
-        """;
-
     private static bool UseStaticSurface => EngineSettings.ReduceFlashing && EngineSettings.StaticCustomMaterials;
     private bool _lastStaticSurface;
 
@@ -240,6 +230,12 @@ public sealed class CustomShaderMaterial : MaterialProvider, ICustomInspectorUI
             {
                 asset.SetCustomShader(shaderPath);
             }
+            if (suppress)
+            {
+                // Keep the material's normal blend and culling behaviour, but use Lumora's
+                // shipped unlit shader instead of an arbitrary animated shader.
+                asset.SetCustomShader(MaterialVariantSource.UnlitFile(BlendMode.Value, Culling.Value));
+            }
 
             var shaderAsset = Shader.Asset;
             var shaderSource = shaderAsset?.Source;
@@ -252,7 +248,7 @@ public sealed class CustomShaderMaterial : MaterialProvider, ICustomInspectorUI
                 var validation = ValidateSource(shaderSource!);
                 if (validation.IsValid)
                 {
-                    if (string.IsNullOrWhiteSpace(shaderPath))
+                    if (!suppress && string.IsNullOrWhiteSpace(shaderPath))
                     {
                         asset.SetCustomShaderSource(WithModes(validation.CompileSource));
                         mainDraws = true;
