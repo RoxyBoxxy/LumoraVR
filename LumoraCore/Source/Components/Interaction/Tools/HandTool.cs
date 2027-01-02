@@ -691,20 +691,18 @@ public sealed class HandTool : Tool
         _bodyNodeStream = null;
         _bodyNodeStreamChecked = false;
 
-        var parent = Slot?.Parent;
-        if (parent == null || parent.IsDestroyed)
+        // middleman touched this, walk up to the positioner slot -lillypk
+        for (var parent = Slot?.Parent; parent != null && !parent.IsDestroyed; parent = parent.Parent)
         {
-            return null;
+            var node = parent.GetComponent<TrackedDeviceDriver>()?.PreferredNode.Value;
+            if (node == BodyNode.LeftController || node == BodyNode.RightController)
+            {
+                _bodyNodeSlot = parent;
+                return _bodyNodeSlot;
+            }
         }
 
-        var node = parent.GetComponent<TrackedDeviceDriver>()?.PreferredNode.Value;
-        if (node != BodyNode.LeftController && node != BodyNode.RightController)
-        {
-            return null;
-        }
-
-        _bodyNodeSlot = parent;
-        return _bodyNodeSlot;
+        return null;
     }
 
     // true = AvatarIK places the bone THROUGH the grip reference, its pose node holds the socket
@@ -839,6 +837,13 @@ public sealed class HandTool : Tool
         if (input?.IsVRActive == true)
         {
             ResolveLaserAnchor(out position, out rotation);
+            // middleman touched this -lillypk
+            rotation = (rotation * HandOffsetPose.LaserRotation(Side.Value)).Normalized;
+            // local like the hand offset: authored in controller axes, turned back out of the middleman
+            // rotation above this slot so the shift lands in the same frame the hand offset uses -lillypk
+            var offset = HandOffsetPose.Rotation(Side.Value).Inverse * HandOffsetPose.LaserPosition(Side.Value);
+            if (offset != float3.Zero)
+                position += offset;
         }
 
         if (float3.Distance(_laserSlot.LocalPosition.Value, position) > LaserAnchorEpsilon)
@@ -2195,7 +2200,8 @@ public sealed class HandTool : Tool
 
         // a UI row offering a reference card beats grabbing the panel, grip a member row to pull the card, grip the
         // frame to move the window -xlinka
-        var grabbable = pulled ?? TryPullProxyFromUI(laser) ?? FindBestGrabbable(_grabber, laser.CurrentTarget, laser.CurrentHitSlot);
+        pulled ??= TryPullProxyFromUI(laser);
+        var grabbable = pulled ?? FindBestGrabbable(_grabber, laser.CurrentTarget, laser.CurrentHitSlot);
         if (grabbable == null)
         {
             return;
@@ -2222,6 +2228,11 @@ public sealed class HandTool : Tool
         if (!_grabber.TryGrab(grabbable, out var held) || held == null)
         {
             return;
+        }
+
+        if (pulled == null && IsCard(held))
+        {
+            ((Component)held).Slot.GlobalPosition = holder.GlobalPosition;
         }
 
         _isHoldingWithLaser = true;
@@ -2298,14 +2309,15 @@ public sealed class HandTool : Tool
         var held = _grabber.GrabbedObjects;
         for (int i = 0; i < held.Count; i++)
         {
-            if (held[i] is Component { Slot: { } slot }
-                && (slot.GetComponent<ReferenceGrip>() is { Temporary.Value: true } || slot.GetComponent<ValueGrip>() != null))
+            if (IsCard(held[i]))
             {
                 return true;
             }
         }
         return false;
     }
+
+    private static bool IsCard(IGrabbable item) => item is Component { Slot: { } slot } && (slot.GetComponent<ReferenceGrip>() is { Temporary.Value: true } || slot.GetComponent<ValueGrip>() != null);
 
     // use the cursor cast ray rather than the hand origin under external cameras
     // pastLoad permits reaching the field behind the carried card - xlinka
@@ -2754,7 +2766,7 @@ public sealed class HandTool : Tool
     // aim before placing, beam and carried object have to come off the same ray -xlinka
     private void WriteHolderPose(InteractionBeam laser, Slot holder, float delta)
     {
-        laser.SetHoldDistance(_laserGrabDistance);
+        laser.SetHoldDistance(_laserGrabDistance, seesPanels: CarriesCard());
         laser.RefreshHeldAim(delta);
         UpdateHolderPosition(laser, holder);
         UpdateHolderRotation(laser, holder);
