@@ -161,8 +161,7 @@ public sealed class ServerRuntime
 
         string version = Version();
         _key = new HostKeySession(() => engine.CDNClient, Config.Server.KeyFile, BuildInfo.Version, MachineIdentity.Local.MachineId,
-            grant => engine.ServerAccount = new AccountCard(grant.ServerId, Clip(grant.ServerName), default, false, string.Empty, default,
-                AccountKind: AccountKinds.Headless), Log);
+            grant => GrantServerAccess(engine, grant), Log);
         _contacts = new OwnerContacts(() => engine.CDNClient?.GetHostFriendsAsync(), Log,
             () => _key?.State == KeyState.Ready ? engine.CDNClient?.AccountUserId : null);
         Lumora.Core.Networking.Session.HostContacts.Server = _contacts;
@@ -176,6 +175,16 @@ public sealed class ServerRuntime
         Log(ServerLogLevel.Info, LogCategories.Server, $"{version}, type help for commands");
     }
 
+    private static void GrantServerAccess(Engine engine, HostTokenGrant grant)
+    {
+        engine.ServerAccount = new AccountCard(grant.ServerId, Clip(grant.ServerName), default, false, string.Empty, default,
+            AccountKind: AccountKinds.Headless);
+
+        if (engine.CDNClient is { } client && engine.Social == null)
+            engine.Social = new Lumora.Core.Social.SocialService(
+                new Lumora.Core.Social.CloudSocialBackend(client),
+                engine.RunOnUpdate);
+    }
     // main thread, every frame - xlinka
     public void Frame(double workMs)
     {
