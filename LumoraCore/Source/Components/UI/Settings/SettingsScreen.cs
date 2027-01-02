@@ -223,9 +223,9 @@ public sealed partial class SettingsScreen : DashboardScreen
 
     // bounded settings use this, so a row can't offer a narrower span than the engine accepts -xlinka
     private ListingSlider Slider(string path, string key, LocaleText label, in SettingRange range,
-        Func<float> read, Action<float> write, Func<float, string> format)
+        Func<float> read, Action<float> write, Func<float, string> format, bool applyOnRelease = false)
     {
-        var slider = Slider(path, key, label, range.Min, range.Max, range.Step, read, write, format);
+        var slider = Slider(path, key, label, range.Min, range.Max, range.Step, read, write, format, applyOnRelease);
         if (range.Top > range.Max)
             slider.TypedMax = range.Top;
         return slider;
@@ -242,7 +242,7 @@ public sealed partial class SettingsScreen : DashboardScreen
     }
 
     private ListingSlider Slider(string path, string key, LocaleText label, float min, float max, float step,
-        Func<float> read, Action<float> write, Func<float, string> format)
+        Func<float> read, Action<float> write, Func<float, string> format, bool applyOnRelease = false)
         => _entries.Add(path, new ListingSlider(key, label)
         {
             Min = min,
@@ -250,6 +250,7 @@ public sealed partial class SettingsScreen : DashboardScreen
             Step = step,
             Read = read,
             Write = write,
+            ApplyOnRelease = applyOnRelease,
             Format = format,
         });
 
@@ -305,6 +306,7 @@ public sealed partial class SettingsScreen : DashboardScreen
 
         ApplyTurnModeGating();
         ApplyTooltipGating();
+        ApplyOffsetGating();
         ApplyHeightStep();
         FollowStandRows();
         RefreshHotbarChoices();
