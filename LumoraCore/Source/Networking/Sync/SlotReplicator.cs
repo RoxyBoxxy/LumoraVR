@@ -76,6 +76,25 @@ public class ReplicatedSlotCollection : ReplicatedObjectCollection<Slot>
         return validity;
     }
 
+    // a slot kept here takes everything above it that the record asked to remove too, else it hangs off a dead parent
+    protected override void KeepAboveKept(List<RefID> asked, HashSet<RefID> kept)
+    {
+        var above = new HashSet<Slot>();
+        foreach (var id in kept)
+        {
+            if (!_elements.TryGetValue(id, out var slot))
+                continue;
+            var parent = slot.Parent;
+            while (parent != null && above.Add(parent))
+                parent = parent.Parent;
+        }
+        foreach (var id in asked)
+        {
+            if (_elements.TryGetValue(id, out var slot) && above.Contains(slot))
+                kept.Add(id);
+        }
+    }
+
     private MessageValidity JudgeOnHost(BinaryMessageBatch syncMessage, BinaryReader reader)
     {
         var sender = syncMessage.SenderUser;
@@ -106,6 +125,10 @@ public class ReplicatedSlotCollection : ReplicatedObjectCollection<Slot>
 
             if (added.Count == 0 || permissions == null)
                 return MessageValidity.Valid;
+
+            // a subtree can't be cut here, so the whole message goes and nobody else gets any of it
+            if (!MatureContent.Allows(World, ask: false) && MatureBatch.Brings(World, syncMessage, added))
+                return MessageValidity.Conflict;
 
             bool spawns = permissions.AllowsDomain(sender, DataModelPermissionDomain.Spawn);
             var landings = new Dictionary<RefID, Slot?>();

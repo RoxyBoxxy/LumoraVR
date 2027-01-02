@@ -198,6 +198,17 @@ public record GroupPoolShare
     [JsonPropertyName("slicedBytes")] public long SlicedBytes { get; init; }
 }
 
+public record GroupAllowanceInfo
+{
+    // may make groups at all, the limit can still be used up
+    [JsonPropertyName("allowed")] public bool Allowed { get; init; }
+    [JsonPropertyName("maxGroups")] public int MaxGroups { get; init; }
+    // the library group isn't counted
+    [JsonPropertyName("owned")] public int Owned { get; init; }
+    // cheapest supporter tier allowing more than MaxGroups, null when none does
+    [JsonPropertyName("unlockTier")] public string? UnlockTier { get; init; }
+}
+
 public record GroupMemberInfo
 {
     [JsonPropertyName("userId")] public string UserId { get; init; } = "";
@@ -460,6 +471,11 @@ public record InventoryItemInfo
     [JsonPropertyName("missingParts")] public List<string>? MissingParts { get; init; }
     // the caller's role in the group does not let them open or spawn it, FileHash comes empty
     [JsonPropertyName("locked")] public bool Locked { get; init; }
+    // a Market-folder copy, the listing and version it came from. the service keeps it as it came
+    [JsonPropertyName("marketListing")] public string? MarketListing { get; init; }
+    [JsonPropertyName("marketVersion")] public int? MarketVersion { get; init; }
+    // root marked 18+. false from an older service
+    [JsonPropertyName("mature")] public bool Mature { get; init; }
 }
 
 public record InventoryDeleteMark

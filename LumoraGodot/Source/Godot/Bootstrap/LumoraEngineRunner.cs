@@ -173,7 +173,23 @@ public partial class LumoraEngineRunner : Node
 		height = 0;
 		if (encoded == null || encoded.Length == 0)
 			return null;
+		// loading threads decode here, never once the game is quitting, see QuitGate -xlinka
+		if (!Lumora.Godot.Hooks.QuitGate.TryEnter())
+			return null;
+		try
+		{
+			return DecodeInGate(encoded, out width, out height);
+		}
+		finally
+		{
+			Lumora.Godot.Hooks.QuitGate.Leave();
+		}
+	}
 
+	private static byte[]? DecodeInGate(byte[] encoded, out int width, out int height)
+	{
+		width = 0;
+		height = 0;
 		using var image = new Image();
 		var error = Lumora.Godot.Helpers.GodotImageLoader.Load(image, encoded);
 		if (error != Error.Ok)
@@ -248,6 +264,7 @@ public partial class LumoraEngineRunner : Node
 		// the data folder setup already said why and quit, nothing here may start on a folder that isn't pinned - xlinka
 		if (ServerBoot.WindowlessGame)
 			return;
+		PowerThrottling.OptOut();
 		_serverMode = ServerBoot.Active;
 		if (_serverMode)
 		{
@@ -1306,6 +1323,14 @@ public partial class LumoraEngineRunner : Node
 			// Steam is already initialized here, early in _Ready -xlinka
 			RegisterNetworkManagers();
 
+			// before InitializeAsync opens the downloads cache and before LocalDB, a moved cache folder switches over here
+			if (!_serverMode)
+			{
+				Lumora.Core.Assets.CacheLocation.Resolve();
+				if (Lumora.Core.Assets.CacheLocation.Custom)
+					Lumora.Core.Engine.CacheFolder = Lumora.Core.Assets.CacheLocation.DownloadsFolder;
+			}
+
 			LumoraLogger.Debug("LumoraEngineRunner: Calling Engine.InitializeAsync()...");
 			await _engine.InitializeAsync();
 
@@ -1505,8 +1530,9 @@ public partial class LumoraEngineRunner : Node
 			_inputInterface.RegisterInputDriver(new ChatOscBridge());
 		LumoraLogger.Log($"Input drivers: keyboard={_keyboardDriver.GetType().Name}, mouse={_mouseDriver.GetType().Name}, gamepad={_gamepadDriver.ConnectedPadCount} pad(s), vr={_vrDriver.VRSystemName}, active={_vrDriver.IsVRActive}");
 
-		_localDB = new LocalDB();
+		_localDB = new LocalDB(cacheRoot: Lumora.Core.Assets.CacheLocation.Root);
 		_ = _localDB.InitializeAsync();
+		Lumora.Core.Assets.CacheMover.AfterStart();
 
 		// wires LocalDB into Engine for local:// URI resolution
 		if (_engine != null)
@@ -1592,6 +1618,19 @@ public partial class LumoraEngineRunner : Node
 				var error = OS.ShellOpen(text);
 				if (error != Error.Ok)
 					LumoraLogger.Warn($"Browser: couldn't open {host}: {error}");
+			}).CallDeferred();
+			return true;
+		}
+
+		public bool OpenFolder(string folder)
+		{
+			if (string.IsNullOrEmpty(folder) || !System.IO.Directory.Exists(folder))
+				return false;
+			Callable.From(() =>
+			{
+				var error = OS.ShellOpen(folder);
+				if (error != Error.Ok)
+					LumoraLogger.Warn($"Folder: couldn't open the file manager: {error}");
 			}).CallDeferred();
 			return true;
 		}
@@ -2030,6 +2069,13 @@ public partial class LumoraEngineRunner : Node
 			ReportXrPacing(pacing);
 		_worldAdvance += advance;
 		Lumora.Godot.Hooks.ViewLatch.On = _xrViewport != null && GodotObject.IsInstanceValid(_xrViewport) && _xrViewport.UseXR;
+		// the compaction the GC pacer holds back only runs in a frame nobody sees, see GcPacer.ViewFrame. a headset with
+		// no OpenXR interface to ask counts as showing -xlinka
+		bool headsetOn = Lumora.Godot.Hooks.ViewLatch.On;
+		bool headsetShowing = headsetOn && (_openXRInterface == null
+			|| _openXRInterface.GetSessionState() is OpenXRInterface.SessionState.Visible or OpenXRInterface.SessionState.Focused);
+		Lumora.Core.GcPacer.ViewFrame(headsetOn, headsetShowing, DisplayServer.WindowIsFocused(),
+			DisplayServer.WindowGetMode() == DisplayServer.WindowMode.Minimized);
 		// Interpolate completed world frames together when view-first, decoupled or threaded. A world frame completed within one display frame lands immediately. - xlinka
 		Lumora.Godot.Hooks.ViewBlend.On = _decoupler.ViewFirst || _decoupler.Decoupled || _worldThreaded;
 		// the uploads drained at the top of this frame, before the world's turn - xlinka
@@ -3314,6 +3360,8 @@ public partial class LumoraEngineRunner : Node
 		Lumora.Core.Engine.PaceVrLoads = false;
 		Lumora.Godot.Hooks.GpuTextureVariants.Shutdown();
 		Lumora.Godot.Hooks.ComputePhysics.Shutdown();
+		Lumora.Godot.Hooks.QuitGate.Shutdown();
+		Lumora.Godot.Hooks.CustomShaderCache.Shutdown();
 		RendererQueueProbe.Shutdown();
 		Lumora.Godot.Debug.RenderQueueWatch.Shutdown();
 		LumoraLogger.Log("LumoraEngineRunner: Shutting down...");

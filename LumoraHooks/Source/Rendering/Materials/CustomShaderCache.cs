@@ -12,14 +12,15 @@ using LumoraLogger = Lumora.Core.Logging.Logger;
 namespace Lumora.Godot.Hooks;
 
 // first RID access can compile on the calling thread, build off main and retain shaders while materials use them - xlinka
-internal static class CustomShaderCache
+public static class CustomShaderCache
 {
     private const int Capacity = 384;
     // cap shader warmups or physics spends longer waiting behind all the pipeline work in godots shared pool - xlinka
     private const int Builders = 1;
     private const int WornOnlyBuilders = 1;
 
-    // small shaders get extra loading workers, toon-sized sources retain the stricter concurrency cap - xlinka
+    // small shaders get extra loading workers while a world builds or a surface still waits on its shader, toon-sized
+    // sources retain the stricter concurrency cap - xlinka
     private const int LoadBuilders = 3;
     private const int SmallSourceChars = 64 * 1024;
 
@@ -49,7 +50,7 @@ internal static class CustomShaderCache
     private static Landing? _activeLanding;
     private static bool _inPump;
     private const double LandBudgetMs = 2.0;
-    private static readonly ManualResetEventSlim _worldBuilding = new(false);
+    private static readonly ManualResetEventSlim _boosted = new(false);
     private static int _pending;
 
     private sealed class Landing(string source, Shader? shader, long landAt)
@@ -69,6 +70,32 @@ internal static class CustomShaderCache
 
     // leaves out card node previews, a world behind two hundred of those held the user out for every single one -xlinka
     public static int Pending => Volatile.Read(ref _pending);
+
+    // a builder still inside the engine when it goes takes the process down on its way out. once quitting a builder
+    // finishes the step it is on and starts no other, and the quit waits for that step. one warm takes about 1.5 s and
+    // past 7 s while a big world loads, it needs nothing from the main thread, and the wait ends the moment the
+    // builders are out -xlinka
+    private static volatile bool _stopping;
+    private static int _inEngine;
+    private const int ShutdownWaitMs = 10000;
+
+    // the runner calls this as the game shuts down, before the engine goes
+    public static void Shutdown()
+    {
+        _stopping = true;
+        // the flag has to land before the count is read, or a builder past its increment can miss it and still go in
+        Interlocked.MemoryBarrier();
+        long until = Stopwatch.GetTimestamp() + ShutdownWaitMs * Stopwatch.Frequency / 1000;
+        while (Volatile.Read(ref _inEngine) > 0)
+        {
+            if (Stopwatch.GetTimestamp() >= until)
+            {
+                LumoraLogger.Warn($"CustomShaderCache: {Volatile.Read(ref _inEngine)} shader build(s) still in the engine after {ShutdownWaitMs / 1000} s of quitting, it goes anyway");
+                break;
+            }
+            Thread.Sleep(1);
+        }
+    }
 
     // every shader holds the graphics driver's copy of each pipeline built for it, most of a megabyte each, for as long as
     // the shader lives. one no material has held for five minutes, a closed world's, goes back to the retire queue, a
@@ -183,6 +210,8 @@ internal static class CustomShaderCache
         try
         {
             shader.GetRid();
+            if (_stopping)
+                return;
             long warmed = Stopwatch.GetTimestamp();
             Warm(shader);
             landAt = LandAfter(warmed);
@@ -261,14 +290,14 @@ internal static class CustomShaderCache
             new Thread(() => Build(_loadLanes, true)) { IsBackground = true, Name = $"Shader load build {i + 1}" }.Start();
     }
 
-    private static void Build(BlockingCollection<string>[] lanes, bool whileWorldBuilds)
+    private static void Build(BlockingCollection<string>[] lanes, bool whileBoosted)
     {
         while (true)
         {
             string key;
-            if (whileWorldBuilds)
+            if (whileBoosted)
             {
-                _worldBuilding.Wait();
+                _boosted.Wait();
                 if (BlockingCollection<string>.TryTakeFromAny(lanes, out key, 200) < 0)
                     continue;
             }
@@ -278,35 +307,57 @@ internal static class CustomShaderCache
             }
             if (key == null)
                 continue;
-            if (_fileShaders.TryRemove(key, out var file))
-            {
-                BuildFile(key, file);
-                continue;
-            }
-            if (!_queued.TryRemove(key, out _))
-                continue;
-            bool late = _late.ContainsKey(key);
-            Shader? shader = null;
-            long landAt = 0;
+            // counted before the check so a shutdown that has just set the flag waits for this one
+            Interlocked.Increment(ref _inEngine);
             try
             {
-                shader = ToonSourceFiles.Make(key);
-                shader.GetRid();
-                if (late)
-                    HeadStart();
-                long warmed = Stopwatch.GetTimestamp();
-                Warm(shader);
-                landAt = LandAfter(warmed);
-                if (late)
-                    NoteLateWarm(Stopwatch.GetElapsedTime(warmed).TotalMilliseconds);
+                if (_stopping)
+                    return;
+                BuildOne(key);
             }
-            catch (Exception ex)
+            finally
             {
-                LumoraLogger.Warn($"CustomShaderCache: building a shader failed: {ex.Message}");
-                shader = null;
+                Interlocked.Decrement(ref _inEngine);
             }
-            _built.Enqueue((key, shader, landAt));
         }
+    }
+
+    private static void BuildOne(string key)
+    {
+        if (_fileShaders.TryRemove(key, out var file))
+        {
+            BuildFile(key, file);
+            return;
+        }
+        if (!_queued.TryRemove(key, out _))
+            return;
+        bool late = _late.ContainsKey(key);
+        Shader? shader = null;
+        long landAt = 0;
+        try
+        {
+            // a quit waits for the step a builder is in, not the rest of its build, so it looks again before each step
+            // that calls into the engine -xlinka
+            shader = ToonSourceFiles.Make(key);
+            if (_stopping)
+                return;
+            shader.GetRid();
+            if (late)
+                HeadStart();
+            if (_stopping)
+                return;
+            long warmed = Stopwatch.GetTimestamp();
+            Warm(shader);
+            landAt = LandAfter(warmed);
+            if (late)
+                NoteLateWarm(Stopwatch.GetElapsedTime(warmed).TotalMilliseconds);
+        }
+        catch (Exception ex)
+        {
+            LumoraLogger.Warn($"CustomShaderCache: building a shader failed: {ex.Message}");
+            shader = null;
+        }
+        _built.Enqueue((key, shader, landAt));
     }
 
     private const double HeadStartMaxMs = 250.0;
@@ -345,7 +396,14 @@ internal static class CustomShaderCache
             arrays[(int)Mesh.ArrayType.TexUV] = new[] { new Vector2(0f, 0f), new Vector2(1f, 0f), new Vector2(0f, 1f) };
             arrays[(int)Mesh.ArrayType.Index] = new[] { 0, 1, 2 };
             var mesh = new ArrayMesh();
-            mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+            // the binding stands a fresh container in for each one left out and holds none of them during the native
+            // call, a collection then can free one under the engine. ours, kept alive past it like MeshLodCache -xlinka
+            var noShapes = new global::Godot.Collections.Array<global::Godot.Collections.Array>();
+            var noLods = new global::Godot.Collections.Dictionary();
+            mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays, noShapes, noLods);
+            System.GC.KeepAlive(arrays);
+            System.GC.KeepAlive(noShapes);
+            System.GC.KeepAlive(noLods);
             var surfaces = mesh.Get("_surfaces").AsGodotArray();
             if (surfaces.Count > 0)
                 _warmSurface = surfaces[0].AsGodotDictionary();
@@ -388,6 +446,13 @@ internal static class CustomShaderCache
         return manager?.PendingFocusWorld is { IsDestroyed: false } pending && !ReferenceEquals(pending, manager.FocusedWorld);
     }
 
+    // a surface on its loading look is waiting for exactly these builds. the load builders stopped at the reveal and two
+    // builders carried the rest, a heavy world's last surfaces came off the look 44 to 50 s in. they keep going now till
+    // the last waiting shader lands, 30 to 34 s. not with a headset on, where the frame comes first, and not while a
+    // world loads, where they held its start back a second - xlinka
+    private static bool SkinUp()
+        => Pending > 0 && !ViewLatch.On && Lumora.Core.Engine.Current?.WorldManager is { } manager && !manager.AnyWorldLoading();
+
     private static void Pump()
     {
         if (_inPump)
@@ -409,12 +474,13 @@ internal static class CustomShaderCache
         long started = Stopwatch.GetTimestamp();
         long until = started + (long)(LandBudgetMs * Stopwatch.Frequency / 1000.0);
         bool building = CanBoostShaderBuilds();
-        if (building != _worldBuilding.IsSet)
+        bool boost = building || SkinUp();
+        if (boost != _boosted.IsSet)
         {
-            if (building)
-                _worldBuilding.Set();
+            if (boost)
+                _boosted.Set();
             else
-                _worldBuilding.Reset();
+                _boosted.Reset();
         }
 
         while (Stopwatch.GetTimestamp() < until && _built.TryDequeue(out var done))
@@ -470,7 +536,7 @@ internal static class CustomShaderCache
         {
             tree.ProcessFrame -= Pump;
             _pumping = false;
-            _worldBuilding.Reset();
+            _boosted.Reset();
         }
     }
 }

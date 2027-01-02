@@ -69,6 +69,16 @@ public sealed partial class SettingsScreen
         Toggle(path, "micmute", "Settings.Audio.MicrophoneMuted".AsLocale("Mute Microphone"),
             () => EngineSettings.MicrophoneMuted, v => EngineSettings.MicrophoneMuted = v,
             "Settings.Audio.MicrophoneMuted.Hint".AsLocale("Nothing is captured or sent while this is on"));
+        var start = ListingChoice.FromEnum<Lumora.Core.Audio.MicStart>("micstart", "Settings.Audio.MicStart".AsLocale("Microphone at Start"),
+            () => EngineSettings.MicStart, v => EngineSettings.MicStart = v);
+        start.Options = new[]
+        {
+            "Settings.Audio.MicStart.Remember".AsLocale("Remember Last").Resolve(),
+            "Settings.Audio.MicStart.Muted".AsLocale("Muted").Resolve(),
+            "Settings.Audio.MicStart.Talking".AsLocale("Talking").Resolve(),
+        };
+        start.DetailText = "Settings.Audio.MicStart.Hint".AsLocale("Each time the game opens. Remember Last keeps the mute as you left it");
+        _entries.Add(path, start);
         var micMode = ListingChoice.FromEnum<Lumora.Core.Audio.MicMode>("micmode", "Settings.Audio.MicMode".AsLocale("Microphone Mode"),
             () => EngineSettings.MicMode, v => EngineSettings.MicMode = v);
         micMode.Options = new[]
@@ -182,11 +192,13 @@ public sealed partial class SettingsScreen
     {
         for (int i = 0; i < devices.Count; i++)
         {
-            if (Lumora.Core.Audio.AudioInputTypes.IsLoopback(Lumora.Core.Audio.AudioInputTypes.Classify(devices[i])))
+            if (Lumora.Core.Audio.AudioInputTypes.IsLoopback(Lumora.Core.Audio.AudioInputTypes.Classify(DeviceLabel(devices[i]))))
                 return true;
         }
         return false;
     }
+
+    private static string DeviceLabel(string device) => Engine.Current?.AudioSystem?.DeviceLabel(device) ?? device;
 
     private static IReadOnlyList<string> AudioDevices(bool input)
     {
@@ -229,9 +241,10 @@ public sealed partial class SettingsScreen
         {
             ordered.Sort((a, b) =>
             {
-                int byType = Lumora.Core.Audio.AudioInputTypes.CaptureOrder(Lumora.Core.Audio.AudioInputTypes.Classify(a))
-                    .CompareTo(Lumora.Core.Audio.AudioInputTypes.CaptureOrder(Lumora.Core.Audio.AudioInputTypes.Classify(b)));
-                return byType != 0 ? byType : string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
+                string labelA = DeviceLabel(a), labelB = DeviceLabel(b);
+                int byType = Lumora.Core.Audio.AudioInputTypes.CaptureOrder(Lumora.Core.Audio.AudioInputTypes.Classify(labelA))
+                    .CompareTo(Lumora.Core.Audio.AudioInputTypes.CaptureOrder(Lumora.Core.Audio.AudioInputTypes.Classify(labelB)));
+                return byType != 0 ? byType : string.Compare(labelA, labelB, StringComparison.OrdinalIgnoreCase);
             });
         }
 
@@ -244,9 +257,10 @@ public sealed partial class SettingsScreen
         };
         foreach (string name in ordered)
         {
+            string label = DeviceLabel(name);
             ids.Add(name);
-            names.Add(name);
-            details.Add(input ? Lumora.Core.Audio.AudioInputTypes.Describe(Lumora.Core.Audio.AudioInputTypes.Classify(name)) : string.Empty);
+            names.Add(label);
+            details.Add(input ? Lumora.Core.Audio.AudioInputTypes.Describe(Lumora.Core.Audio.AudioInputTypes.Classify(label)) : string.Empty);
         }
         string saved = SavedDevice(input);
         if (saved.Length > 0 && IndexIn(ids, saved) < 0)
@@ -329,7 +343,7 @@ public sealed partial class SettingsScreen
         IReadOnlyList<Lumora.Audio.Wasapi.AudioOutputEndpoint>? outputs = null;
         if (HasStreamDevices)
         {
-            try { outputs = Lumora.Audio.Wasapi.WasapiEndpoints.EnumerateOutputs(); }
+            try { outputs = Lumora.Audio.StreamOutputs.Enumerate(); }
             catch (Exception) { outputs = null; }
         }
         World?.RunSynchronously(() =>
@@ -358,14 +372,23 @@ public sealed partial class SettingsScreen
             System.Threading.Tasks.Task.Run(ListAudioDevices);
     }
 
-    private static bool HasStreamDevices => HasDesktopWindow && OperatingSystem.IsWindows();
+    private static bool HasStreamDevices => HasDesktopWindow && Lumora.Audio.StreamOutputs.Supported;
+
+    private bool _streamOutputsAsked;
 
     private void BuildStreamDeviceChoices(IReadOnlyList<Lumora.Audio.Wasapi.AudioOutputEndpoint>? listed = null)
     {
         if (!HasStreamDevices)
             return;
 
-        var outputs = listed ?? Lumora.Audio.Wasapi.WasapiEndpoints.EnumerateOutputs();
+        // linux lists them with sound server round trips, so the page shows the last list and asks again off this
+        // thread, the answer rebuilds it
+        var outputs = listed ?? (OperatingSystem.IsWindows() ? Lumora.Audio.StreamOutputs.Enumerate() : Lumora.Audio.StreamOutputs.Known);
+        if (listed == null && !OperatingSystem.IsWindows() && !_streamOutputsAsked)
+        {
+            _streamOutputsAsked = true;
+            System.Threading.Tasks.Task.Run(ListAudioDevices);
+        }
         var ids = new List<string> { string.Empty };
         var names = new List<string> { "Settings.Audio.StreamNone".AsLocale("No Stream Device").Resolve() };
         foreach (var output in outputs)

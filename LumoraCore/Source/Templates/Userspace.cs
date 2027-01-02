@@ -5,6 +5,7 @@ using System;
 using Lumora.Core.Components;
 using Lumora.Core.Components.Interaction;
 using Lumora.Core.Components.UI;
+using Lumora.Core.Components.UI.Feedback;
 using Lumora.Core.Input;
 using Lumora.Core.Logging;
 using Lumora.Core.Math;
@@ -42,6 +43,7 @@ namespace Lumora.Core.Templates
                 userspaceRoot.AddSlot("Chat Box").AttachComponent<Components.Chat.DesktopChatBox>();
 
                 userspaceRoot.AddSlot("Height Step").AttachComponent<HeightStep>();
+                userspaceRoot.AddSlot("Crash Prompt").AttachComponent<FeedbackCrashPrompt>();
 
                 // radial context menu lives per user in the game world, built by AvatarAssembler and opened by
                 // HandTool, items come from ContextMenuOffer components at open time
@@ -141,6 +143,9 @@ namespace Lumora.Core.Templates
             var controller = bodyNodes.AddSlot(isLeft ? "LeftController" : "RightController");
             var positioner = controller.AttachComponent<TrackedDeviceDriver>();
             positioner.PreferredNode.Value = isLeft ? BodyNode.LeftController : BodyNode.RightController;
+            // middleman touched this -lillypk
+            var offsetMiddleMan = controller.AddSlot("OffsetMiddleMan");
+            offsetMiddleMan.Persistent.Value = false;
 
             var pointer = controller.AttachComponent<UserspacePointer>();
             pointer.Side.Value = side;

@@ -141,6 +141,21 @@ public class WorldManager : IDisposable
         return false;
     }
 
+    // a world this machine hosts with someone else in it, a stall here stalls them too
+    public bool HostsOthers()
+    {
+        lock (_worldsLock)
+        {
+            for (int i = 0; i < _worlds.Count; i++)
+            {
+                var world = _worlds[i];
+                if (!world.IsDestroyed && world.IsAuthority && world.UserCount > 1)
+                    return true;
+            }
+        }
+        return false;
+    }
+
     public IReadOnlyList<World> Worlds
     {
         get
@@ -388,8 +403,9 @@ public class WorldManager : IDisposable
         }
     }
 
+    // mature = host it 18+, held in LoadsAsMature since the pick only reaches WorldSettings after the load
     public World OpenSavedWorld(string path, string worldName = null!, bool fromCloudRecord = false,
-        World.WorldAccessLevel? access = null, Action<World>? loaded = null, bool focus = true, ushort? fixedPort = null)
+        World.WorldAccessLevel? access = null, Action<World>? loaded = null, bool focus = true, ushort? fixedPort = null, bool mature = false)
     {
         if (string.IsNullOrEmpty(path) || !System.IO.File.Exists(path))
             return null!;
@@ -401,17 +417,24 @@ public class WorldManager : IDisposable
         var world = StartSessionDeferred(name, port, LocalHostName, "", SessionVisibility.Private,
             16,
             () => Persistence.WorldStorage.ReadTree(path),
-            (w, tree) => Persistence.WorldStorage.IntegrateTreeStaged(w, tree, path, ok =>
+            (w, tree) =>
             {
-                if (ok && !fromCloudRecord)
-                    Security.ItemSeals.DropForeignOnLoad(w.RootSlot);
-                if (string.IsNullOrEmpty(w.Configuration?.HostGroupId.Value))
-                    SeedAccessLevel(w, level);
-                if (ok)
-                    loaded?.Invoke(w);
-                // a world saved 18+ is 18+ from before it runs
-                w.Session?.RefreshWorldClaim();
-            }));
+                w.LoadsAsMature = mature;
+                Persistence.WorldStorage.IntegrateTreeStaged(w, tree, path, ok =>
+                {
+                    if (ok && !fromCloudRecord)
+                        Security.ItemSeals.DropForeignOnLoad(w.RootSlot);
+                    if (string.IsNullOrEmpty(w.Configuration?.HostGroupId.Value))
+                        SeedAccessLevel(w, level);
+                    else
+                        SavedGroupHosting.Resume(w, level);
+                    if (ok)
+                        loaded?.Invoke(w);
+                    // copies a saved 18+ switch into the session metadata
+                    w.Session?.RefreshWorldClaim();
+                    w.LoadsAsMature = false;
+                });
+            });
         if (world != null && focus)
             SwitchToWorld(world);
         return world!;
@@ -934,6 +957,9 @@ public class WorldManager : IDisposable
         }
     }
 
+    // userspace always first. the dash, its rig and panels read the session world a frame back, but the local home is
+    // made before userspace so it would update ahead, the rig's tracked nodes then read the home's tracking space after
+    // this frame's walk or turn with the rig still where it was and the dash beam leaves a frame off the hand -xlinka
     private void CollectRunningWorlds(List<World> output)
     {
         output.Clear();
@@ -944,7 +970,10 @@ public class WorldManager : IDisposable
                 var world = _worlds[i];
                 if (world.State == World.WorldState.Running && !world.IsDestroyed)
                 {
-                    output.Add(world);
+                    if (ReferenceEquals(world, _userspaceWorld))
+                        output.Insert(0, world);
+                    else
+                        output.Add(world);
                 }
             }
         }

@@ -64,6 +64,10 @@ public readonly struct InventoryEntry
     public long Version { get; init; }
     // a group's item or world this account's role there may not spawn or open, sent without its file
     public bool Locked { get; init; }
+    // a Market-folder copy names its listing. the service keeps it as it came, a changed one saves as a new item
+    public string? MarketListing { get; init; }
+    // the root is marked 18+, not just a part
+    public bool Mature { get; init; }
 
     public bool IsBroken => MissingParts is { Count: > 0 };
     public bool IsFolder => Kind == InventoryEntryKind.Folder;
@@ -202,6 +206,8 @@ public static partial class Inventory
                 MissingParts = missing,
                 Version = item.Version,
                 Locked = item.Locked,
+                MarketListing = item.MarketListing,
+                Mature = item.Mature,
             });
             // the accounts own item, whatever parts this machine still has get re-uploaded
             if (missing != null && string.IsNullOrEmpty(ownerId) && item.Link == null)
@@ -246,6 +252,8 @@ public static partial class Inventory
             MissingParts = MissingOf(item.MissingParts),
             Version = item.Version,
             Locked = item.Locked,
+            MarketListing = item.MarketListing,
+            Mature = item.Mature,
         };
     }
 
@@ -804,10 +812,11 @@ public static partial class Inventory
     {
         if (world?.RootSlot == null || !File.Exists(path))
             return null;
+        Slot? slot = null;
         try
         {
             using var own = world.EnterSpawnAllocation();
-            var slot = world.RootSlot.AddSlot(string.IsNullOrWhiteSpace(name) ? "Item" : name);
+            slot = world.RootSlot.AddSlot(string.IsNullOrWhiteSpace(name) ? "Item" : name);
             var tree = ReadItem(path) ?? throw new InvalidDataException("File does not contain a saved object graph.");
             slot.LoadObject(tree);
             RestorePlacement(slot, tree, world.LocalUser?.Root);
@@ -816,6 +825,8 @@ public static partial class Inventory
         catch (Exception ex)
         {
             Logging.Logger.Error($"Inventory: failed to load '{name}': {ex.Message}");
+            if (slot != null && !slot.IsDestroyed)
+                slot.Destroy();
             return null;
         }
     }
@@ -836,10 +847,11 @@ public static partial class Inventory
     {
         if (world?.RootSlot == null)
             return null;
+        Slot? slot = null;
         try
         {
             using var own = world.EnterSpawnAllocation();
-            var slot = world.RootSlot.AddSlot(string.IsNullOrWhiteSpace(name) ? "Item" : name);
+            slot = world.RootSlot.AddSlot(string.IsNullOrWhiteSpace(name) ? "Item" : name);
             slot.LoadObject(tree);
             RestorePlacement(slot, tree, world.LocalUser?.Root);
             return slot;
@@ -847,6 +859,9 @@ public static partial class Inventory
         catch (Exception ex)
         {
             Logging.Logger.Error($"Inventory: failed to load '{name}': {ex.Message}");
+            // don't leave an empty named slot behind
+            if (slot != null && !slot.IsDestroyed)
+                slot.Destroy();
             return null;
         }
     }

@@ -38,6 +38,14 @@ public abstract class BinaryMessageBatch : SyncMessage
 
     public int PayloadByteSize => _stream != null ? (int)_stream.Length : 0;
 
+    // the records' bytes as they came, read only, for the sync thread before an apply
+    internal ReadOnlySpan<byte> Payload => _stream != null && _stream.TryGetBuffer(out var bytes)
+        ? bytes.AsSpan(0, (int)_stream.Length)
+        : ReadOnlySpan<byte>.Empty;
+
+    // the sync thread readied the component types this batch names, see BatchTypeNames
+    internal bool TypesWarmed;
+
     public override int CompressionThreshold => 150;
 
     public BinaryMessageBatch(ulong stateVersion, ulong syncTick, IConnection sender = null!)
@@ -162,6 +170,27 @@ public abstract class BinaryMessageBatch : SyncMessage
         target.FinishDataRecord(record.TargetID);
         if (record.Coalescable)
             target.MarkLastRecordCoalescable();
+    }
+
+    // HOST. the record starting at that offset goes on with new bytes, put on the end of the buffer so offsets a
+    // validator still holds on the old ones stay good
+    internal bool ReplaceDataRecord(long startOffset, RefID targetID, ReadOnlySpan<byte> data)
+    {
+        for (int i = 0; i < _dataRecords.Count; i++)
+        {
+            var record = _dataRecords[i];
+            if (record.StartOffset != startOffset || record.TargetID != targetID)
+                continue;
+            long position = _stream.Position;
+            _stream.Position = _stream.Length;
+            record.StartOffset = (int)_stream.Position;
+            _stream.Write(data);
+            record.EndOffset = (int)_stream.Position;
+            _dataRecords[i] = record;
+            _stream.Position = position;
+            return true;
+        }
+        return false;
     }
 
     public void MarkLastRecordCoalescable() => MarkCoalescable(_dataRecords.Count - 1);

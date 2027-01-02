@@ -105,6 +105,9 @@ internal static class ShaderFiles
     };
 
     private static bool _preloadStarted;
+    private static volatile bool _preloading;
+    private static readonly StringName LoadMethod = "load";
+    private static Variant _heldAtQuit;
 
     private static void StartPreload(Task listing)
     {
@@ -113,6 +116,7 @@ internal static class ShaderFiles
         _preloadStarted = true;
         if (System.Environment.GetEnvironmentVariable("LUMORA_SHADER_PRELOAD") == "0" || DisplayServer.GetName() == "headless")
             return;
+        _preloading = true;
         new System.Threading.Thread(() => Preload(listing))
         {
             IsBackground = true,
@@ -154,20 +158,40 @@ internal static class ShaderFiles
                     if (Kept.TryGetValue(path, out var kept) && GodotObject.IsInstanceValid(kept))
                         continue;
                 }
-                var shader = ResourceLoader.Load<Shader>(path);
-                if (shader == null)
-                    continue;
-                if (shader.GetMode() == Shader.Mode.Sky)
+                // a quit in the first seconds killed the game on its way out: this thread sat in a load, the load hands
+                // a file's include hookups to main and waits a frame for them, main let it go only in its last clean-up
+                // and the shader came back to a script side that was gone. the load comes back as a plain value here,
+                // and turns into a shader only inside the gate, never once the game is quitting -xlinka
+                var file = ResourceLoader.Singleton.Call(LoadMethod, path, string.Empty, (int)ResourceLoader.CacheMode.Reuse);
+                if (!QuitGate.TryEnter())
                 {
-                    shader.GetRid();
-                    skies++;
+                    // kept to the end, letting it go now would free the shader while the engine is going
+                    _heldAtQuit = file;
+                    return;
                 }
-                lock (Gate)
+                try
                 {
-                    if (!Kept.TryGetValue(path, out var kept) || !GodotObject.IsInstanceValid(kept))
-                        Kept[path] = shader;
+                    using (file)
+                    {
+                        if (file.AsGodotObject() is not Shader shader)
+                            continue;
+                        if (shader.GetMode() == Shader.Mode.Sky)
+                        {
+                            shader.GetRid();
+                            skies++;
+                        }
+                        lock (Gate)
+                        {
+                            if (!Kept.TryGetValue(path, out var kept) || !GodotObject.IsInstanceValid(kept))
+                                Kept[path] = shader;
+                        }
+                        loaded++;
+                    }
                 }
-                loaded++;
+                finally
+                {
+                    QuitGate.Leave();
+                }
             }
             LumoraLogger.Log($"ShaderFiles: {loaded} shipped shader files read ahead on a low thread, {skies} sky shaders "
                 + $"built there too, in {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:0} ms");
@@ -175,6 +199,10 @@ internal static class ShaderFiles
         catch (Exception ex)
         {
             LumoraLogger.Warn($"ShaderFiles: loading shader files ahead stopped, the rest load on first use: {ex.Message}");
+        }
+        finally
+        {
+            _preloading = false;
         }
     }
 
@@ -191,6 +219,8 @@ internal static class ShaderFiles
         if (depth > 12)
             return;
         string[] entries;
+        if (!QuitGate.TryEnter())
+            return;
         try
         {
             entries = ResourceLoader.ListDirectory(folder);
@@ -199,6 +229,10 @@ internal static class ShaderFiles
         {
             LumoraLogger.Warn($"ShaderFiles: could not list {folder}: {ex.Message}");
             return;
+        }
+        finally
+        {
+            QuitGate.Leave();
         }
         foreach (var entry in entries)
         {
@@ -212,7 +246,9 @@ internal static class ShaderFiles
     private static void Adopt()
     {
         using var godotSideCost = global::Lumora.Godot.Hooks.GodotSideCost.Time("ShaderFiles");
-        if (_listing is { IsCompleted: false })
+        // the read-ahead thread keeps every file it loads. adopting beside it had main fetch a shader from the cache
+        // while that thread was still wrapping the same one, and the game died at start in GetCachedRef -xlinka
+        if (_listing is { IsCompleted: false } || _preloading)
             return;
         var shipped = _shipped;
         if (shipped == null || shipped.Length == 0)

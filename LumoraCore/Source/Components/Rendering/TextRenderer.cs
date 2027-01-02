@@ -116,6 +116,12 @@ public class TextRenderer : ProceduralMesh, IPrimaryColorSource
     private float _builtSize;
     private bool _builtLookups;
 
+    // the first font every glyph of the last build came from and its atlas epoch then, null when any glyph came from
+    // elsewhere or was missing. a font gaining glyphs can't change such a text, FontMoved lets it be -xlinka
+    private FontAsset? _ownFont;
+    private TextureAsset? _ownAtlas;
+    private int _ownEpoch;
+
     // TextFontWatch's, which font this text follows and where it sits in that list
     private IAssetProvider<FontSet>? _watchedProvider;
     internal TextFontWatch.Group? FontWatchGroup;
@@ -132,6 +138,30 @@ public class TextRenderer : ProceduralMesh, IPrimaryColorSource
         bool changed = hidden ? (_hiddenBy ??= new()).Add(source) : _hiddenBy?.Remove(source) == true;
         if (changed && _rendererSlot is { IsDestroyed: false })
             _rendererSlot.ActiveSelf.Value = _hiddenBy == null || _hiddenBy.Count == 0;
+    }
+
+    private Slot? _sortRoot;
+    private int _sortOrder;
+    private float _sortSlack;
+
+    // local, never synced. the generated renderer joins the sort group of root at this order, see
+    // MeshRenderer.TransparencySortRoot and TransparencySortSlack
+    public void SetTransparencySort(Slot? root, int order, float slack = 0f)
+    {
+        _sortRoot = root;
+        _sortOrder = order;
+        _sortSlack = slack;
+        ApplyTransparencySort();
+    }
+
+    private void ApplyTransparencySort()
+    {
+        if (_renderer == null || _renderer.IsDestroyed)
+            return;
+        if (_renderer.SortingOrder.Value != _sortOrder)
+            _renderer.SortingOrder.Value = _sortOrder;
+        _renderer.TransparencySortSlack = _sortSlack;
+        _renderer.TransparencySortRoot = _sortRoot;
     }
 
     // a material binds one atlas so one submesh + material each. pool grows to the high-water mark, reused each regen
@@ -309,7 +339,14 @@ public class TextRenderer : ProceduralMesh, IPrimaryColorSource
             RegenerateMesh();
             return;
         }
-        TextShaper.RequestGlyphs(font, _builtShaped, _builtSize);
+        // every glyph from the first font and none of them moved, so asking again would get the same lookups
+        if (primary != null && ReferenceEquals(primary, _builtPrimary) && ReferenceEquals(primary, _ownFont)
+            && primary.AtlasEpoch == _ownEpoch && ReferenceEquals(primary.AtlasTexture, _ownAtlas))
+        {
+            _builtGeneration = font.CacheGeneration;
+            return;
+        }
+        TextShaper.RequestGlyphs(font, _builtShaped, _builtSize, background: true);
         if (ReferenceEquals(primary, _builtPrimary) && _shaper.LookupsStillHold())
         {
             _builtGeneration = font.CacheGeneration;
@@ -328,6 +365,19 @@ public class TextRenderer : ProceduralMesh, IPrimaryColorSource
         _builtShaped = shaped;
         _builtSize = _size;
         _builtLookups = lookups;
+        _ownFont = null;
+        _ownAtlas = null;
+        if (lookups && font != null && _builtPrimary is { } first)
+        {
+            // the epoch read either side of the check, a move in between and it doesn't count
+            int epoch = first.AtlasEpoch;
+            if (_shaper.AllOwnedBy(font, first) && first.AtlasEpoch == epoch)
+            {
+                _ownFont = first;
+                _ownAtlas = first.AtlasTexture;
+                _ownEpoch = epoch;
+            }
+        }
     }
 
     private void EnsureLocalRenderer()
@@ -351,6 +401,7 @@ public class TextRenderer : ProceduralMesh, IPrimaryColorSource
         // every glyph, shite either way -xlinka
         _renderer.ShadowCastMode.Value = ShadowCastMode.Off;
         ApplyViewDistance();
+        ApplyTransparencySort();
     }
 
     private void ApplyViewDistance()
@@ -430,7 +481,9 @@ public class TextRenderer : ProceduralMesh, IPrimaryColorSource
         if (anyBold)
             mesh.SetHasUV(1, true);
 
-        TextShaper.RequestGlyphs(font, shaped, _size);
+        // new glyphs draw on the glyph thread, an avatar's labels drew theirs here at 12-130 ms each and froze the frame
+        // for up to a second. a pending one is a gap till it lands and the font watch rebuilds this text -xlinka
+        TextShaper.RequestGlyphs(font, shaped, _size, background: true);
         _shaper.KeepLookups = true;
         _shaper.Shape(font, shaped, _size, wrap: false, maxWidth: 0f, sizeArg, nobrArg);
         NoteBuilt(font, shaped, lookups: true);

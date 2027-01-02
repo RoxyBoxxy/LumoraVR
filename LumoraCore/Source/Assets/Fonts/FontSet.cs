@@ -69,7 +69,8 @@ public sealed class FontSet : DynamicAsset
         Volatile.Write(ref _fonts, next);
     }
 
-    public void RequestGlyph(int codepoint, float size)
+    // background: the set's own fonts draw it on the glyph thread, see FontAsset.RequestGlyphInBackground
+    public void RequestGlyph(int codepoint, float size, bool background = false)
     {
         // per-glyph hot path so no alloc, no enumerator, nothing
         // if the set got swapped mid walk walk the new one so the glyph is resident in whatever generation gets drawn -xlinka
@@ -77,7 +78,12 @@ public sealed class FontSet : DynamicAsset
         while (true)
         {
             for (int i = 0; i < fonts.Length; i++)
-                fonts[i].RequestGlyph(codepoint, size);
+            {
+                if (background)
+                    fonts[i].RequestGlyphInBackground(codepoint, size);
+                else
+                    fonts[i].RequestGlyph(codepoint, size);
+            }
 
             var current = Volatile.Read(ref _fonts);
             if (ReferenceEquals(current, fonts))
@@ -92,8 +98,9 @@ public sealed class FontSet : DynamicAsset
     {
         if ((fonts.Length == 0 && !_useFallbackOnly) || FontFallback.Source is not { } source || FontFallback.IsInvisible(codepoint))
             return;
+        // one of them still drawing it counts as having it, its answer decides once it lands
         for (int i = 0; i < fonts.Length; i++)
-            if (fonts[i].TryGetGlyph(codepoint, size, out _, out _))
+            if (fonts[i].TryGetGlyph(codepoint, size, out _, out _) || fonts[i].GlyphPending(codepoint))
                 return;
         int generation = source.Generation;
         var font = source.FontFor(codepoint);
@@ -127,6 +134,15 @@ public sealed class FontSet : DynamicAsset
                 {
                     font = candidate;
                     return true;
+                }
+                // still drawing on the glyph thread: a gap for now, never a later font's letter or a '?' that turns into
+                // this one a frame later
+                if (candidate.GlyphPending(codepoint))
+                {
+                    metrics = default;
+                    uvRect = default;
+                    font = null;
+                    return false;
                 }
             }
 
@@ -170,6 +186,50 @@ public sealed class FontSet : DynamicAsset
         uvRect = default;
         font = null;
         return false;
+    }
+
+    // AN EMOJI CLUSTER IS ONE GLYPH FROM THE FONT THAT DRAWS ITS FIRST CODEPOINT
+    // false = draw it codepoint by codepoint as ever. pending = that font is still working it out or drawing it, the
+    // text gets another look when it lands -xlinka
+    public bool TryGetCluster(string cluster, int first, float size, out GlyphMetrics metrics, out Rect uvRect, out FontAsset? font,
+        out bool pending)
+    {
+        pending = false;
+        metrics = default;
+        uvRect = default;
+        font = null;
+        if (!TryGetGlyph(first, size, out _, out _, out var host) || host == null)
+            return false;
+        if (!host.TryGetCluster(cluster, out int key))
+        {
+            pending = host.ClusterPending(cluster);
+            return false;
+        }
+        if (host.TryGetGlyph(key, size, out metrics, out uvRect))
+        {
+            font = host;
+            return true;
+        }
+        pending = host.GlyphPending(key);
+        return false;
+    }
+
+    // the cluster's own codepoints are asked for as usual, this adds the joined glyph once the font says it has one
+    public void RequestCluster(string cluster, int first, float size, bool background = false)
+    {
+        if (!TryGetGlyph(first, size, out _, out _, out var host) || host == null)
+            return;
+        if (!host.TryGetCluster(cluster, out int key))
+        {
+            host.RequestCluster(cluster);
+            return;
+        }
+        if (host.TryGetGlyph(key, size, out _, out _))
+            return;
+        if (background)
+            host.RequestGlyphInBackground(key, size);
+        else
+            host.RequestGlyph(key, size);
     }
 
     public float GetLineHeight(float size)

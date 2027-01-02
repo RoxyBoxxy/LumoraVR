@@ -418,6 +418,7 @@ public static class InventorySync
                 SavedUtc = DateTime.UtcNow,
                 State = InventoryRowState.Pending,
                 BaseVersion = baseVersion is > 0 ? baseVersion : null,
+                Mature = string.Equals(kind, Inventory.WorldKind, StringComparison.OrdinalIgnoreCase) ? null : MatureTree.Marked(tree.TryGetNode("Object")),
             };
             if (!await db.PutRowAsync(Table, row.Id, row.ToFields()).ConfigureAwait(false))
             {
@@ -938,7 +939,8 @@ public static class InventorySync
         var entries = new List<AssetManifestEntry>(manifest.Count);
         foreach (var entry in manifest)
             entries.Add(Listed(entry, entry.Type));
-        entries.AddRange(await VariantsAsync(service, db, manifest, ct).ConfigureAwait(false));
+        var refused = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        entries.AddRange(await VariantsAsync(service, db, manifest, refused, ct).ConfigureAwait(false));
         ct.ThrowIfCancellationRequested();
 
         var packed = DataTreeConverter.SaveToBytes(tree);
@@ -969,6 +971,7 @@ public static class InventorySync
             NoteVersion(row, saved.Version);
 
         Inventory.Keep(hash, packed, row.IsWorld);
+        GpuRungUploader.QueueAfterSave(db, manifest, tree, new Sink(service, reportProgress: false), row.Account, refused);
         return Outcome.Done(hash, lost.Count == 0 ? null : InventoryPartsLocale.Lost(row.Name, lost.Count).Resolve());
     }
 
@@ -982,7 +985,7 @@ public static class InventorySync
             based = row.BaseVersion;
         }
         var answer = await service.PutItemAsync(row.Id, row.Name, row.Kind, row.Folder, hash, thumbnail, size, row.Mode, entries,
-            row.Owner, CancellationToken.None, based).ConfigureAwait(false);
+            row.Owner, CancellationToken.None, based, row.Mature).ConfigureAwait(false);
         // a service without picture support keeps it as an object
         if (answer.Status == HttpStatusCode.BadRequest && answer.Error == "bad-kind" && row.Kind == Inventory.ImageKind)
         {
@@ -990,7 +993,7 @@ public static class InventorySync
                 row.Kind = Inventory.ObjectKind;
             Bump();
             answer = await service.PutItemAsync(row.Id, row.Name, row.Kind, row.Folder, hash, thumbnail, size, row.Mode, entries,
-                row.Owner, CancellationToken.None, based).ConfigureAwait(false);
+                row.Owner, CancellationToken.None, based, row.Mature).ConfigureAwait(false);
         }
         if (answer.Error == AccountEmail.NotVerifiedCode)
             return answer;
@@ -1009,7 +1012,7 @@ public static class InventorySync
             }
             Bump();
             return await service.PutItemAsync(row.Id, row.Name, row.Kind, Inventory.Root, hash, thumbnail, size, row.Mode, entries,
-                null, CancellationToken.None, based).ConfigureAwait(false);
+                null, CancellationToken.None, based, row.Mature).ConfigureAwait(false);
         }
         if (answer.Status != HttpStatusCode.NotFound || (answer.Error != null && answer.Error != "folder") || row.Folder == Inventory.Root)
             return answer;
@@ -1018,7 +1021,7 @@ public static class InventorySync
             row.Folder = Inventory.Root;
         Bump();
         return await service.PutItemAsync(row.Id, row.Name, row.Kind, Inventory.Root, hash, thumbnail, size, row.Mode, entries,
-            row.Owner, CancellationToken.None, based).ConfigureAwait(false);
+            row.Owner, CancellationToken.None, based, row.Mature).ConfigureAwait(false);
     }
 
     // open worlds saved as this item now stand on the version this machine just wrote, so the next save from one goes
@@ -1082,7 +1085,7 @@ public static class InventorySync
     // nothing
     // only a textures first uploader can register variants -xlinka
     private static async Task<List<AssetManifestEntry>> VariantsAsync(IInventoryService service, LocalDB db, List<CloudAssetEntry> manifest,
-        CancellationToken ct)
+        HashSet<string> refused, CancellationToken ct)
     {
         var sink = new Sink(service);
         var made = new List<AssetManifestEntry>();
@@ -1102,7 +1105,7 @@ public static class InventorySync
             {
                 try
                 {
-                    sent[i] = await CloudVariantUploader.UploadAsync(db, textures[i].LocalUri, textures[i].Hash, sink, token).ConfigureAwait(false);
+                    sent[i] = await CloudVariantUploader.UploadAsync(db, textures[i].LocalUri, textures[i].Hash, sink, token, refused).ConfigureAwait(false);
                 }
                 catch (NotImplementedException)
                 {
@@ -1424,7 +1427,14 @@ public static class InventorySync
         public long Total;
         public long Done;
 
-        public Sink(IInventoryService service) => _service = service;
+        // the background ready copies go up through one of these with no progress, the save's bar is long finished
+        private readonly bool _reportProgress;
+
+        public Sink(IInventoryService service, bool reportProgress = true)
+        {
+            _service = service;
+            _reportProgress = reportProgress;
+        }
 
         public async Task<IReadOnlyCollection<string>?> MissingAsync(IReadOnlyList<string> hashes, CancellationToken ct)
         {
@@ -1435,7 +1445,7 @@ public static class InventorySync
         public async Task<(string? Hash, string? Error)> StoreAsync(byte[] bytes, string extension, CancellationToken ct)
         {
             var hash = ContentHash.FromBytes(bytes);
-            var answer = await _service.UploadAsync(hash, bytes, extension, new Sent(this, bytes.LongLength), ct).ConfigureAwait(false);
+            var answer = await _service.UploadAsync(hash, bytes, extension, _reportProgress ? new Sent(this, bytes.LongLength) : null, ct).ConfigureAwait(false);
             if (answer.Success)
                 return (hash, null);
             Note(answer);

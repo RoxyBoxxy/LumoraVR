@@ -78,6 +78,13 @@ public class GodotMouseDriver : IMouseDriver, IInputDriver
     // at high refresh rates
     private float2 _smoothedDelta = float2.Zero;
 
+    // off the window by its leave signal or by the cursor against the window rect, whichever says so first. a held
+    // button keeps the leave signal back on some desktops, the rect doesnt care
+    // wayland never says where a window sits so only the signal works there - xlinka
+    private readonly bool _windowPlaceUnknown = DisplayServer.GetName() == "Wayland";
+    private bool _windowWatched;
+    private bool _pointerOff;
+
     public GodotMouseDriver()
     {
         // raw events for lower latency, HandleInputEvent does the accumulating
@@ -121,11 +128,15 @@ public class GodotMouseDriver : IMouseDriver, IInputDriver
         // something points with the cursor like an open context menu or a pointing camera, so it stays where put and
         // clicks go to the view like on the dash. the pointer's own reticle follows it, so the system arrow only shows
         // when the reticle is off, two cursors on one spot otherwise - xlinka
+        // a pinned cursor is locked so it never wanders off or stops at the screen edge, the pointer keeps the spot it
+        // was pinned on
         else if (cursorFree)
         {
-            desiredMouseMode = Lumora.Core.EngineSettings.ReticleStyle == Lumora.Core.EngineSettings.ReticleShape.Off
-                ? global::Godot.Input.MouseModeEnum.Visible
-                : global::Godot.Input.MouseModeEnum.Hidden;
+            desiredMouseMode = Lumora.Core.Engine.Current?.InputInterface?.CursorPinned == true
+                ? global::Godot.Input.MouseModeEnum.Captured
+                : Lumora.Core.EngineSettings.ReticleStyle == Lumora.Core.EngineSettings.ReticleShape.Off
+                    ? global::Godot.Input.MouseModeEnum.Visible
+                    : global::Godot.Input.MouseModeEnum.Hidden;
             _waitForClick = false;
         }
         else if (captureWanted)
@@ -200,6 +211,11 @@ public class GodotMouseDriver : IMouseDriver, IInputDriver
         Vector2 mousePos = TouchEnabled ? _touchPosition : DisplayServer.MouseGetPosition();
         float2 position = new float2(mousePos.X, mousePos.Y);
 
+        WatchWindow();
+        Lumora.Core.Engine.Current?.InputInterface?.ReportCursorInWindow(TouchEnabled
+            || global::Godot.Input.MouseMode == global::Godot.Input.MouseModeEnum.Captured
+            || (!_pointerOff && OverWindow(mousePos)));
+
         mouse.DesktopPosition.UpdateValue(position, deltaTime);
         mouse.Position.UpdateValue(position, deltaTime);
 
@@ -256,6 +272,11 @@ public class GodotMouseDriver : IMouseDriver, IInputDriver
         }
         else if (@event is InputEventMouseButton mouseButton)
         {
+            // presses only land over the window, so one makes up for an enter signal that never came. not the wheel,
+            // that can go to the focused window wherever the cursor is
+            if (mouseButton.Pressed && mouseButton.ButtonIndex is not (MouseButton.WheelUp or MouseButton.WheelDown
+                    or MouseButton.WheelLeft or MouseButton.WheelRight))
+                _pointerOff = false;
             if (mouseButton.ButtonIndex == MouseButton.Left)
             {
                 if (mouseButton.Pressed && DashboardToggle.IsDashboardVisible
@@ -280,6 +301,24 @@ public class GodotMouseDriver : IMouseDriver, IInputDriver
                 _pendingHorizontalScrollDelta -= 1f;
             }
         }
+    }
+
+    private void WatchWindow()
+    {
+        if (_windowWatched || global::Godot.Engine.GetMainLoop() is not SceneTree { Root: { } root })
+            return;
+        _windowWatched = true;
+        root.MouseEntered += () => _pointerOff = false;
+        root.MouseExited += () => _pointerOff = true;
+    }
+
+    private bool OverWindow(Vector2 screen)
+    {
+        if (_windowPlaceUnknown)
+            return true;
+        var at = DisplayServer.WindowGetPosition();
+        var size = DisplayServer.WindowGetSize();
+        return screen.X >= at.X && screen.Y >= at.Y && screen.X < at.X + size.X && screen.Y < at.Y + size.Y;
     }
 
     // any pad button down or stick pushed, last frame's reading since the pad driver runs after this one

@@ -105,8 +105,45 @@ public abstract class GrabSpawnerBase : Component
     protected bool AsksWorld => ReferenceID.IsAuthorityID && World is { IsAuthority: false, AllowsWorldEditing: true } world
         && (!world.AllowsItemSpawning || world.DataModelPermissions?.AllowsDomain(world.LocalUser, DataModelPermissionDomain.Spawn) == false);
 
+    // someone else's grab on a dispenser the wearer made and wears, whose copies land under the wearer. only the wearer's
+    // machine can put anything there so it makes the copy and the asking hand takes it. a copy of something under Avatar
+    // Protection goes out with the same protection or not at all -xlinka
+    protected bool AsksWearer
+    {
+        get
+        {
+            if (!Lumora.Warden.PermissionEngine.OwnContent || World?.LocalUser is not { } here
+                || WornPress.WearerOf(this) is not { } wearer || ReferenceEquals(wearer, here))
+                return false;
+            var template = Template.Target;
+            return template != null && LandsUnder(template)?.ActiveUser is { } person && ReferenceEquals(person, wearer);
+        }
+    }
+
+    // the wearer's machine, making the copy another user's hand asked for
+    protected bool MakesForWearer => Lumora.Warden.PermissionEngine.OwnContent && World?.LocalUser is { } here
+        && ReferenceEquals(WornPress.WearerOf(this), here);
+
+    // the wearer's machine, with another user's hand asking for a copy
+    internal bool ServesHere(Grabber grabber) => MakesForWearer && !ReferenceEquals(grabber.OwningUser, World?.LocalUser);
+
+    // runs on the machine making the copy, see Grabber.DispenseFrom
+    internal virtual void DispenseFor(Grabber grabber)
+    {
+    }
+
+    // SpawnParent, or the world root where that would put the copy inside what it copies
+    private Slot? LandsUnder(Slot template)
+    {
+        var parent = SpawnParent.Target;
+        if (parent == null || parent.IsDestroyed || ReferenceEquals(parent, template) || parent.IsDescendantOf(template))
+            return World?.RootSlot;
+        return parent;
+    }
+
     // null when refused. position/rotation only apply with overridePose, false keeps the template's world pose
-    protected Grabbable? Spawn(in float3 position, in floatQ rotation, bool overridePose)
+    // carrySeal = a copy for someone else's hand, see CarriesSeal
+    protected Grabbable? Spawn(in float3 position, in floatQ rotation, bool overridePose, bool carrySeal = false)
     {
         string? blocked = DescribeBlock() is { } line ? Lumora.Core.Localization.LocaleManager.ResolveEnglish(in line)
             : AsksWorld ? "only the authority makes these for you" : null;
@@ -116,13 +153,9 @@ public abstract class GrabSpawnerBase : Component
             return null;
         }
 
-        var template = Template.Target;
+        var template = Template.Target!;
         var world = World!;
-        var parent = SpawnParent.Target;
-        // a parent inside the template's subtree would put the copy inside what it copies
-        if (parent == null || parent.IsDestroyed || ReferenceEquals(parent, template)
-            || parent.IsDescendantOf(template))
-            parent = world.RootSlot;
+        var parent = LandsUnder(template);
         if (parent == null)
             return null;
 
@@ -132,7 +165,15 @@ public abstract class GrabSpawnerBase : Component
             // locked world freezes authority writes too, except authored logic on authored content which this is
             // any other dispenser makes the copy as its user, host included
             using (MakesAsWorld ? world.DataModelPermissions?.EnterAuthoredContentScope(this) : world.EnterSpawnAllocation())
+            {
                 copy = Stamp(template, parent, position, rotation, overridePose);
+                if (carrySeal && copy is { IsDestroyed: false } && !CarriesSeal(template, copy))
+                {
+                    Logging.Logger.Warn($"GrabSpawner on {ParentHierarchyToString()} made no copy: its protection could not go with it");
+                    copy.Destroy();
+                    return null;
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -153,6 +194,19 @@ public abstract class GrabSpawnerBase : Component
 
         InspectorUndo.Record(this, SlotExistenceUndoBatch.Created(world, new[] { copy }, UndoLocale.Spawn));
         return grabbable;
+    }
+
+    // the wearer's protection over the template goes onto the copy before anyone else can hold it. the signature isn't
+    // tied to a slot so it checks out on the copy too, anyone else's save leaves it out and the host bins the copy if
+    // someone strips it -xlinka
+    private bool CarriesSeal(Slot template, Slot copy)
+    {
+        if (Security.ItemSeals.SealOf(template) is not { } seal)
+            return true;
+        if (!seal.IsOwnedBy(Security.ItemSeals.AccountOf(World?.LocalUser)))
+            return false;
+        Security.ItemSeals.CarryOnto(seal, copy);
+        return copy.GetComponent<AvatarProtection>() is { IsDestroyed: false, IsSigned: true } own && Security.ItemSeals.SameSeal(own, seal);
     }
 
     private Slot? Stamp(Slot template, Slot parent, in float3 position, in floatQ rotation, bool overridePose)
@@ -191,6 +245,22 @@ public abstract class GrabSpawnerBase : Component
         if (mark == null || _live.Contains(mark))
             return;
         _live.Add(mark);
+        // a copy the wearer's machine made for a hand of ours that asked, taken next update once it has settled in
+        if (Lumora.Warden.PermissionEngine.OwnContent && World?.LocalUser is { } here && WornPress.WearerOf(this) is { } wearer
+            && !ReferenceEquals(wearer, here) && wearer.HoldsByte(mark.ReferenceID.GetUserByte()))
+            RunInUpdates(1, () => TakeAsked(mark, here));
+    }
+
+    private void TakeAsked(GrabSpawnMark mark, User here)
+    {
+        if (mark.IsDestroyed || mark.Slot?.GetComponent<Grabbable>() is not { IsDestroyed: false, IsGrabbed: false } copy
+            || here.Root?.Slot is not { IsDestroyed: false } root)
+            return;
+        foreach (var hand in root.GetComponentsInChildren<Grabber>())
+        {
+            if (hand.TakeDispensed(this, copy))
+                return;
+        }
     }
 
     internal void UnregisterInstance(GrabSpawnMark mark)

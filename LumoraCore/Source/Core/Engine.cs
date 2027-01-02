@@ -503,10 +503,13 @@ public class Engine : IDisposable
                     FavouriteKeyboard.Attach();
                 }
                 InventorySync.Attach(CDNClient);
+                // a server hosting decides who may wear a market item too
+                MarketLicences.Attach(CDNClient);
                 if (!IsDedicatedServer)
                 {
                     ShareInbox.Start();
                     AccountEmail.Attach(CDNClient);
+                    Wallet.Attach(CDNClient);
                     OnlinePresence.Attach(CDNClient);
                     // friends, requests, blocks and chats come in with the account through the client. presence goes out
                     // to friends from the focused world -xlinka

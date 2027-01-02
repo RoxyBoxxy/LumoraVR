@@ -587,8 +587,21 @@ public sealed class InputBindingMap
             return;
         if (on)
             _claimers.Add(action);
-        else
-            _claimers.Remove(action);
+        else if (_claimers.Remove(action))
+            LetGoOfClaimed(action);
+    }
+
+    // a control still down when the claim ends keeps away from every press till it comes up, or letting go of the free
+    // camera's look with ctrl and D still held duplicates whatever the hand is carrying
+    private void LetGoOfClaimed(InputAction action)
+    {
+        var bindings = action.Bindings;
+        for (int b = 0; b < bindings.Count; b++)
+        {
+            var physical = PhysicalControl(bindings[b].Control);
+            if (IsDown(physical))
+                Take(_waitForUp, physical, int.MaxValue);
+        }
     }
 
     public void HoldControl(InputActionSet owner, in ControlRef control)
@@ -1167,8 +1180,9 @@ public sealed class InputBindingMap
             return turn == StickParts.None && fly == StickParts.None ? StickRole.WalkAndStrafe : StickRole.Custom;
         if (move == StickParts.Forward && fly == StickParts.None)
             return turn == StickParts.Sideways ? StickRole.WalkAndTurn : StickRole.WalkOnly;
+        // a turn-only stick that also moves you up/down in fly and noclip woulud be TurnOnly, one that doesn't is TurnOnlyNoUpDown - vix
         if (move == StickParts.None && turn == StickParts.Sideways)
-            return StickRole.TurnOnly;
+            return fly == StickParts.Forward ? StickRole.TurnOnly : StickRole.TurnOnlyNoUpDown;
         return StickRole.Custom;
     }
 
@@ -1186,7 +1200,7 @@ public sealed class InputBindingMap
             StickRole.WalkAndTurn or StickRole.WalkOnly => new InputBinding(stick, BindingAxis.Y, BindingAxis.Y),
             _ => null,
         };
-        InputBinding? turn = role is StickRole.WalkAndTurn or StickRole.TurnOnly ? new InputBinding(stick, BindingAxis.X) : null;
+        InputBinding? turn = role is StickRole.WalkAndTurn or StickRole.TurnOnly or StickRole.TurnOnlyNoUpDown ? new InputBinding(stick, BindingAxis.X) : null;
         InputBinding? fly = role == StickRole.TurnOnly ? new InputBinding(stick, BindingAxis.Y) : null;
 
         bool moved = Rebind(Locomotion.Move, stick, move);

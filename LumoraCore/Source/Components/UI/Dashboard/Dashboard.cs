@@ -9,6 +9,7 @@ using Lumora.Core;
 using Lumora.Core.Assets;
 using Lumora.Core.Components.Assets;
 using Lumora.Core.Components.Interaction;
+using Lumora.Core.Components.UI.Feedback;
 using Lumora.Core.Math;
 
 namespace Lumora.Core.Components.UI;
@@ -241,12 +242,13 @@ public class Dashboard : UIComponent, IUIDropTarget
     }
 
     private static bool OpensFilledFor(Type type)
-        => type == typeof(WorldsScreen) || type == typeof(InventoryScreen) || type == typeof(DesktopScreen);
+        => type == typeof(WorldsScreen) || type == typeof(InventoryScreen) || type == typeof(DesktopScreen) || type == typeof(MarketScreen);
 
     // open size and minimum per app, picked to fit the layout in the dash's 720 unit height. unlisted = workspace default
     private static float2 DefaultSizeFor(Type type)
     {
         if (type == typeof(WorldsScreen)) return new float2(1120f, 640f);
+        if (type == typeof(MarketScreen)) return new float2(1120f, 640f);
         if (type == typeof(DesktopScreen)) return new float2(900f, 540f);
         if (type == typeof(SessionScreen)) return new float2(760f, 560f);
         if (type == typeof(SettingsScreen)) return new float2(900f, 600f);
@@ -256,12 +258,14 @@ public class Dashboard : UIComponent, IUIDropTarget
         if (type == typeof(ProfileScreen)) return new float2(1160f, 640f);
         if (type == typeof(FileBrowserScreen)) return new float2(800f, 540f);
         if (type == typeof(DebugScreen)) return new float2(880f, 580f);
+        if (type == typeof(FeedbackScreen)) return new float2(760f, 640f);
         return new float2(420f, 320f);
     }
 
     private static float2 MinSizeFor(Type type)
     {
         if (type == typeof(WorldsScreen)) return new float2(680f, 500f);
+        if (type == typeof(MarketScreen)) return new float2(680f, 500f);
         if (type == typeof(InventoryScreen)) return new float2(680f, 560f);
         if (type == typeof(SessionScreen)) return new float2(520f, 420f);
         // below this width the list and page stack, the header still needs the height
@@ -272,6 +276,7 @@ public class Dashboard : UIComponent, IUIDropTarget
         if (type == typeof(DesktopScreen)) return new float2(560f, 400f);
         if (type == typeof(FileBrowserScreen)) return new float2(460f, 400f);
         if (type == typeof(DebugScreen)) return new float2(480f, 360f);
+        if (type == typeof(FeedbackScreen)) return new float2(560f, 480f);
         if (type == typeof(DashboardScreen)) return new float2(300f, 200f);
         return new float2(380f, 280f);
     }

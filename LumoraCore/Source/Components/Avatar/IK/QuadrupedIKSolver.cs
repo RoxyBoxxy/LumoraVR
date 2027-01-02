@@ -44,7 +44,7 @@ public sealed class QuadrupedIKSolver
         public FabrikSolver.HingeLimit[] PlanLimits;
         public float PlanFold;
         public bool HasFoldPlan;
-        // shortest root-to-paw span the hinges really allow toward each of MinSpanAngles off the rest reach, the
+        // shortest root-to-paw span the hinges really allow toward each of SpanAngles off the rest reach, the
         // girdle hinge included, and the chain length they were measured at. empty = not measured
         public float[] MinSpans;
         public float MinSpanLength;
@@ -217,6 +217,8 @@ public sealed class QuadrupedIKSolver
     // rig is built arse backwards
     private int _spineRootIndex;
     private Slot? _bodyRoot;
+    // the bone the pelvis targets are for. _spine[0] except on hips hung off a body bone beside the chest
+    private Slot? _pelvisEnd;
     private readonly List<Slot> _neck = new();
     private float3[] _spineJoints = Array.Empty<float3>();
     private float[] _spineLengths = Array.Empty<float>();
@@ -253,6 +255,7 @@ public sealed class QuadrupedIKSolver
         // setup, never in a per-frame path
         var pelvis = rig.TryGetBone(QuadNode.Pelvis);
         var chest = rig.TryGetBone(QuadNode.Chest);
+        Slot? hipsOffSpine = null;
         if (IsAncestorOf(pelvis, chest))
             AddHierarchyPath(pelvis!, chest!, _spine);
         else if (IsAncestorOf(chest, pelvis))
@@ -260,8 +263,16 @@ public sealed class QuadrupedIKSolver
             AddHierarchyPath(chest!, pelvis!, _spine);
             _spine.Reverse();
         }
+        // hips and chest side by side off one body bone. the spine runs body bone to chest and the hips ride on the
+        // body bone, still aimed by the pelvis targets. no chain = no spine = the avatar refuses to go on -xlinka
+        else if (SharedBodyBone(rig, pelvis, chest) is { } body)
+        {
+            AddHierarchyPath(body, chest!, _spine);
+            hipsOffSpine = pelvis;
+        }
+        _pelvisEnd = hipsOffSpine ?? (_spine.Count > 0 ? _spine[0] : null);
 
-        var spineRoot = _spine.Count > 0 ? (IsAncestorOf(pelvis, chest) ? pelvis : chest) : null;
+        var spineRoot = _spine.Count > 0 ? (IsAncestorOf(_spine[0], _spine[^1]) ? _spine[0] : _spine[^1]) : null;
         var head = rig.TryGetBone(QuadNode.Head);
         _bodyRoot = spineRoot;
         if (spineRoot != null && head != null && !head.IsDestroyed)
@@ -412,6 +423,29 @@ public sealed class QuadrupedIKSolver
         return chain;
     }
 
+    // the nearest bone under the avatar root that carries both, null when they only meet at the root or above it
+    private static Slot? SharedBodyBone(QuadrupedRig rig, Slot? pelvis, Slot? chest)
+    {
+        if (pelvis == null || chest == null || pelvis == chest || pelvis.IsDestroyed || chest.IsDestroyed
+            || !IsAncestorOf(rig.Slot, pelvis))
+            return null;
+        for (var at = pelvis.Parent; at != null && at != rig.Slot; at = at.Parent)
+        {
+            if (!rig.LeavesOut(at) && IsAncestorOf(at, chest))
+                return at;
+        }
+        return null;
+    }
+
+    // false = the hips and chest share no chain the spine can be solved along, the setup refuses the rig
+    public static bool HasSpine(QuadrupedRig? rig)
+    {
+        var pelvis = rig?.TryGetBone(QuadNode.Pelvis);
+        var chest = rig?.TryGetBone(QuadNode.Chest);
+        return rig != null && pelvis != null && chest != null
+               && (IsAncestorOf(pelvis, chest) || IsAncestorOf(chest, pelvis) || SharedBodyBone(rig, pelvis, chest) != null);
+    }
+
     private static bool IsAncestorOf(Slot? ancestor, Slot? descendant)
     {
         if (ancestor == null || descendant == null)
@@ -540,7 +574,7 @@ public sealed class QuadrupedIKSolver
 
         if (_spine.Count >= 2)
         {
-            RestPelvisPosition = _spine[0].GlobalPosition;
+            RestPelvisPosition = (_pelvisEnd ?? _spine[0]).GlobalPosition;
             RestChestPosition = _spine[^1].GlobalPosition;
             RestPelvisHeight = RestPelvisPosition.y;
             RestChestHeight = RestChestPosition.y;
@@ -873,10 +907,11 @@ public sealed class QuadrupedIKSolver
         if (!MinSpansStale(ref limb))
             return;
         limb.MinSpanLength = PlanLength(ref limb);
-        if (limb.MinSpans == null || limb.MinSpans.Length != MinSpanAngles.Length)
-            limb.MinSpans = new float[MinSpanAngles.Length];
-        for (int k = 0; k < MinSpanAngles.Length; k++)
-            limb.MinSpans[k] = limb.MinSpanLength > 1e-5f ? MeasureMinSpan(ref limb, MinSpanAngles[k]) : 0f;
+        var angles = SpanAngles(ref limb);
+        if (limb.MinSpans == null || limb.MinSpans.Length != angles.Length)
+            limb.MinSpans = new float[angles.Length];
+        for (int k = 0; k < angles.Length; k++)
+            limb.MinSpans[k] = limb.MinSpanLength > 1e-5f ? MeasureMinSpan(ref limb, angles[k]) : 0f;
         limb.MinSpanShape ??= new float[count];
         limb.MinSpanLimits ??= new FabrikSolver.HingeLimit[count];
         float sum = MathF.Max(limb.MinSpanLength, 1e-6f);
@@ -913,6 +948,15 @@ public sealed class QuadrupedIKSolver
     // radians off the rest reach, in the leg's plane, a paw planted behind folds differently from one under the root
     private static readonly float[] MinSpanAngles = { -0.8f, -0.4f, 0f, 0.4f, 0.8f };
 
+    // a leg with no blade folds the same every way and five angles cover it. a blade limits the shoulder hinge and
+    // the shortest span bends between those five, so legs on a blade get the finer table -xlinka
+    private static readonly float[] BladeSpanAngles =
+    {
+        -0.8f, -0.7f, -0.6f, -0.5f, -0.4f, -0.3f, -0.2f, -0.1f, 0f, 0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f,
+    };
+
+    private static float[] SpanAngles(ref LimbChain limb) => limb.ChainStart > 0 ? BladeSpanAngles : MinSpanAngles;
+
     // the min span toward a paw offset from the root, read off the table, at the live chain length
     private float MinSpanToward(ref LimbChain limb, float3 rootToPaw)
     {
@@ -925,17 +969,20 @@ public sealed class QuadrupedIKSolver
         float angle = rest.LengthSquared > 1e-10f && toward.LengthSquared > 1e-10f
             ? FabrikSolver.SignedAngle(rest.Normalized, toward.Normalized, normal)
             : 0f;
+        var angles = SpanAngles(ref limb);
+        if (spans.Length != angles.Length)
+            return 0f;
         float span;
-        if (angle <= MinSpanAngles[0])
+        if (angle <= angles[0])
             span = spans[0];
-        else if (angle >= MinSpanAngles[^1])
+        else if (angle >= angles[^1])
             span = spans[^1];
         else
         {
             int k = 0;
-            while (k < MinSpanAngles.Length - 2 && angle > MinSpanAngles[k + 1])
+            while (k < angles.Length - 2 && angle > angles[k + 1])
                 k++;
-            float t = (angle - MinSpanAngles[k]) / (MinSpanAngles[k + 1] - MinSpanAngles[k]);
+            float t = (angle - angles[k]) / (angles[k + 1] - angles[k]);
             span = spans[k] + (spans[k + 1] - spans[k]) * t;
         }
         return span * limb.ChainLength / limb.MinSpanLength;
@@ -970,20 +1017,65 @@ public sealed class QuadrupedIKSolver
                 hasReference, reference, limb.BestJoints, out _,
                 iterations: System.Math.Max(LimbIterations, 1), tolerance: MathF.Max(LimbTolerance, 1e-6f),
                 stallNudgeRadians: StallNudgeRadians);
-            float3 at = root;
-            for (int i = 0; i < n - 1; i++)
-            {
-                float3 d = joints[i + 1] - joints[i];
-                float len = d.Length;
-                if (len > 1e-8f)
-                    at += d / len * limb.ChainLengths[i];
-            }
-            if (float3.Distance(at, goal) <= tolerance)
+            if (float3.Distance(WalkedEnd(joints, limb.ChainLengths, root), goal) <= tolerance)
                 hi = mid;
             else
                 lo = mid;
         }
         return hi;
+    }
+
+    // where the paw lands with every segment at its real length along the solved joint directions
+    private static float3 WalkedEnd(float3[] joints, float[] lengths, float3 root)
+    {
+        float3 at = root;
+        for (int i = 0; i < joints.Length - 1; i++)
+        {
+            float3 d = joints[i + 1] - joints[i];
+            float len = d.Length;
+            if (len > 1e-8f)
+                at += d / len * lengths[i];
+        }
+        return at;
+    }
+
+    private float3[] _heldFold = Array.Empty<float3>();
+
+    // only runs on a stalled leg left longer than its goal, so a few extra solves on a crouch edge and none otherwise
+    private void HoldNearestFold(ref LimbChain limb, float3 root, float3 goal, float3 normal, bool hasReference,
+        float3 reference)
+    {
+        var joints = limb.Joints;
+        int n = joints.Length;
+        float3 reach = goal - root;
+        float dist = reach.Length;
+        float tolerance = MathF.Max(limb.ChainLength * 0.004f, 1e-4f);
+        float span = float3.Distance(WalkedEnd(joints, limb.ChainLengths, root), root);
+        if (dist < 1e-6f || span <= dist + tolerance)
+            return;
+        if (_heldFold.Length < n)
+            _heldFold = new float3[n];
+        Array.Copy(joints, _heldFold, n);
+        float3 direction = reach / dist;
+        float lo = dist, hi = span;
+        for (int iter = 0; iter < 6; iter++)
+        {
+            float mid = (lo + hi) * 0.5f;
+            float3 at = root + direction * mid;
+            SeedLimbPose(ref limb, root, at, normal);
+            FabrikSolver.SolveHingeChain(joints, limb.ChainLengths, at, normal, limb.Hinges,
+                hasReference, reference, limb.BestJoints, out _,
+                iterations: System.Math.Max(LimbIterations, 1), tolerance: MathF.Max(LimbTolerance, 1e-6f),
+                stallNudgeRadians: StallNudgeRadians);
+            if (float3.Distance(WalkedEnd(joints, limb.ChainLengths, root), at) <= tolerance)
+            {
+                hi = mid;
+                Array.Copy(joints, _heldFold, n);
+            }
+            else
+                lo = mid;
+        }
+        Array.Copy(_heldFold, joints, n);
     }
 
     private static float PlanLength(ref LimbChain limb)
@@ -1062,23 +1154,36 @@ public sealed class QuadrupedIKSolver
             BeginFrame();
         _frameBegun = false;
 
-        float3 pelvisTarget = _spine[0].GlobalPosition + LocomotionOffset;
+        float3 pelvisTarget = (_pelvisEnd ?? _spine[0]).GlobalPosition + LocomotionOffset;
         float3 chestTarget = _spine[^1].GlobalPosition + LocomotionOffset;
+        float3 spineStart;
         if (chassis.Valid)
         {
             pelvisTarget = chassis.PelvisPosition + LocomotionOffset;
             chestTarget = chassis.ChestPosition + LocomotionOffset;
-            pelvisTarget = LimitCrouchHeight(pelvisTarget, false, paws);
-            chestTarget = LimitCrouchHeight(chestTarget, true, paws);
+            float3 crouchedChest = chestTarget;
+            pelvisTarget = LimitCrouchHeight(pelvisTarget, false, paws, chestTarget);
+            chestTarget = LimitCrouchHeight(crouchedChest, true, paws, pelvisTarget);
+            // forelegs folded all the way hold the chest up. the rear comes up by as much or the back tips up at the
+            // front, the forelegs fold less on a tipped back and the chest has to go higher still
+            float held = chestTarget.y - crouchedChest.y;
+            if (held > 1e-4f && pelvisTarget.y < chassis.PelvisPosition.y + LocomotionOffset.y + held)
+            {
+                pelvisTarget.y = chassis.PelvisPosition.y + LocomotionOffset.y + held;
+                chestTarget = LimitCrouchHeight(crouchedChest, true, paws, pelvisTarget);
+            }
 
+            spineStart = SpineStart(pelvisTarget, chestTarget);
             // move the common body ancestor so separate head and spine branches stay together
             bool pelvisIsRoot = _spineRootIndex == 0;
             var bodyRoot = _bodyRoot ?? _spine[_spineRootIndex];
-            float3 shift = (pelvisIsRoot ? pelvisTarget : chestTarget) - _spine[_spineRootIndex].GlobalPosition;
+            float3 shift = (pelvisIsRoot ? spineStart : chestTarget) - _spine[_spineRootIndex].GlobalPosition;
             WriteGlobalPosition(bodyRoot, bodyRoot.GlobalPosition + shift);
         }
+        else
+            spineStart = SpineStart(pelvisTarget, chestTarget);
 
-        SolveSpineBeam(pelvisTarget, chestTarget, chassis);
+        SolveSpineBeam(spineStart, chestTarget, chassis);
 
         if (head.Valid && _neck.Count > 0)
         {
@@ -1093,9 +1198,12 @@ public sealed class QuadrupedIKSolver
 
     // unequal segment lengths leave a min reach even at full flex. keep the body above it from planted supports so a
     // paw lift doesnt lift or tilt the body
-    private float3 LimitCrouchHeight(float3 anchor, bool front, LimbTarget[] paws)
+    private float3 LimitCrouchHeight(float3 anchor, bool front, LimbTarget[] paws, float3 otherEnd)
     {
-        var bodyBone = front ? _spine[^1] : _spine[0];
+        var pelvisEnd = _pelvisEnd ?? _spine[0];
+        var bodyBone = front ? _spine[^1] : pelvisEnd;
+        // bones are still at rest in here
+        float3 restBack = _spine[^1].GlobalPosition - pelvisEnd.GlobalPosition;
         for (int i = 0; i < QuadLimb.Count; i++)
         {
             ref var limb = ref _limbs[i];
@@ -1106,27 +1214,72 @@ public sealed class QuadrupedIKSolver
             EnsureFoldPlan(ref limb);
             float3 direction = limb.ChainRestRootToEnd.Normalized;
             float planned = BuildLimbPose(ref limb, float3.Zero, direction, limb.RestPlaneNormal, 1f, true);
-            float3 offset = limb.Bones[limb.ChainStart].GlobalPosition - bodyBone.GlobalPosition;
+            float3 restOffset = limb.Bones[limb.ChainStart].GlobalPosition - bodyBone.GlobalPosition;
+            float3 offset = restOffset;
             float3 support = target.HasSupportPosition ? target.SupportPosition : target.Position;
-            float3 horizontal = anchor + offset - support;
-            horizontal.y = 0f;
-            // a swing passes under the root, so a paw planted far back cant let the body down further than the leg
-            // folds when it comes through
-            float3 swing = anchor + offset - target.Position;
-            swing.y = 0f;
-            if (swing.LengthSquared < horizontal.LengthSquared)
-                horizontal = swing;
-            horizontal *= 1f - System.Math.Clamp(target.StepLift, 0f, 1f);
-            // the shortest span leans with where the paw is, three goes settle the height it needs
-            float height = MathF.Sqrt(MathF.Max(planned * planned - horizontal.LengthSquared, 0f));
-            for (int k = 0; k < 3; k++)
+            float lifted = 1f - System.Math.Clamp(target.StepLift, 0f, 1f);
+            floatQ tilt = floatQ.Identity;
+            float height = 0f;
+            int start = limb.ChainStart;
+            float3 blade = start > 0 ? limb.RestOffsets[start] - limb.RestOffsets[start - 1] : float3.Zero;
+            float3 bladeShift = float3.Zero;
+            // the shortest span leans with where the paw is and with the back, the hinges tilt with it. a chest held over
+            // a sunk pelvis folds the forelegs less than a level back does, read level a crouched deer put its front
+            // hooves 2 cm into the floor. a few goes settle the height and the tilt that gives -xlinka
+            for (int k = 0; k < 4; k++)
             {
-                float minimum = MathF.Max(planned, MinSpanToward(ref limb, horizontal * -1f - float3.Up * height));
+                float3 horizontal = anchor + offset - support;
+                horizontal.y = 0f;
+                // a swing passes under the root, so a paw planted far back cant let the body down further than the leg
+                // folds when it comes through
+                float3 swing = anchor + offset - target.Position;
+                swing.y = 0f;
+                if (swing.LengthSquared < horizontal.LengthSquared)
+                    horizontal = swing;
+                horizontal *= lifted;
+                if (k == 0)
+                    height = MathF.Sqrt(MathF.Max(planned * planned - horizontal.LengthSquared, 0f));
+                float minimum;
+                floatQ bladeTurn = floatQ.Identity;
+                if (start > 0)
+                {
+                    // the blade swings toward the paw before the leg folds and takes the shoulder hinge and the
+                    // leg root with it, read off the blade at rest the fold comes out short and the hoof sinks -xlinka
+                    float3 toPaw = horizontal * -1f - float3.Up * height;
+                    float3 bladeToPaw = toPaw + tilt * blade + bladeShift;
+                    bladeTurn = floatQ.AxisAngleRad(limb.RestPlaneNormal, BladeSwing(ref limb, bladeToPaw));
+                    minimum = MathF.Max(planned, MinSpanToward(ref limb, tilt.Inverse * (bladeTurn.Inverse * toPaw)));
+                }
+                else
+                    minimum = MathF.Max(planned,
+                        MinSpanToward(ref limb, tilt.Inverse * (horizontal * -1f - float3.Up * height)));
                 height = MathF.Sqrt(MathF.Max(minimum * minimum - horizontal.LengthSquared, 0f));
+                float3 at = anchor;
+                at.y = MathF.Max(anchor.y, support.y + height - offset.y);
+                tilt = FabrikSolver.FromToRotation(restBack, front ? at - otherEnd : otherEnd - at);
+                offset = tilt * restOffset;
+                if (start > 0)
+                {
+                    float3 tiltedBlade = tilt * blade;
+                    bladeShift = bladeTurn * tiltedBlade - tiltedBlade;
+                    offset += bladeShift;
+                }
             }
             anchor.y = MathF.Max(anchor.y, support.y + height - offset.y);
         }
         return anchor;
+    }
+
+    // hips riding on a body bone ahead of them seesaw up as the back pitches nose down, so the body bone goes where
+    // the whole back turned as one puts the hips on the pelvis target. aim the body bone at it and the rear stands
+    // 2 cm tall and the hind paws skate on every bloody walk -xlinka
+    private float3 SpineStart(float3 pelvisTarget, float3 chestTarget)
+    {
+        var hips = _pelvisEnd;
+        if (hips == null || hips == _spine[0])
+            return pelvisTarget;
+        floatQ turn = FabrikSolver.FromToRotation(_spine[^1].GlobalPosition - hips.GlobalPosition, chestTarget - pelvisTarget, float3.Up);
+        return pelvisTarget + turn * (_spine[0].GlobalPosition - hips.GlobalPosition);
     }
 
     private int SpineIndex(int index) => _spineRootIndex == 0 ? index : _spine.Count - 1 - index;
@@ -1478,7 +1631,11 @@ public sealed class QuadrupedIKSolver
 
         // 3-arg overload, otherwise a paw swinging past its own root flips the plane at the antiparallel crossing
         // and a trot does swing that bloody far
-        floatQ swing = FabrikSolver.FromToRotation(limb.ChainRestRootToEnd, toGoal, limb.RestPlaneNormal);
+        // a girdle leg's plane turns with the bone carrying the girdle, the shoulder hinge is measured off that girdle.
+        // kept in the rest frame a body turned 3 degrees off the avatar folds one foreleg 1.5 cm short -xlinka
+        floatQ carried = start > 0 ? CarriedTurn(limb.Bones[0]) : floatQ.Identity;
+        floatQ swing = FabrikSolver.FromToRotation(
+            carried * limb.ChainRestRootToEnd, toGoal, carried * limb.RestPlaneNormal) * carried;
         float3 planeNormal = swing * limb.RestPlaneNormal;
 
         // pooled, no fresh float3[n] per limb per frame
@@ -1533,6 +1690,11 @@ public sealed class QuadrupedIKSolver
             hasRootReference, rootReference, limb.BestJoints, out limb.LastStats,
             iterations: System.Math.Max(LimbIterations, 1), tolerance: MathF.Max(LimbTolerance, 1e-6f),
             stallNudgeRadians: StallNudgeRadians);
+
+        // a goal a few mm inside the shortest fold stalls over a centimetre off and misses the end pin, the paw sinks
+        // that far into the floor. back out along the reach to the nearest span MeasureMinSpan would pass -xlinka
+        if (!limb.LastStats.EndPinned && !limb.LastReachClamped)
+            HoldNearestFold(ref limb, root, goal, planeNormal, hasRootReference, rootReference);
 
         // bones are written as rotations, the rendered chain is root + segments at exact length not the solved joints
         // one rigid rotation about the root keeps hinge angles and leaves only radial error -xlinka
@@ -1603,31 +1765,50 @@ public sealed class QuadrupedIKSolver
             return upper.GlobalPosition;
 
         float3 nrm = limb.RestPlaneNormal;
-        float3 restReach = limb.RestRootToEnd - nrm * float3.Dot(limb.RestRootToEnd, nrm);
-        float3 toGoal = goal - scapPos;
-        toGoal -= nrm * float3.Dot(toGoal, nrm);
-        if (restReach.LengthSquared > 1e-10f && toGoal.LengthSquared > 1e-10f)
+        float angle = BladeSwing(ref limb, goal - scapPos);
+        limb.LastScapulaSwing = angle;
+        if (MathF.Abs(angle) > 1e-5f)
         {
-            float swingAngle = FabrikSolver.SignedAngle(restReach.Normalized, toGoal.Normalized, nrm);
-            float angle = System.Math.Clamp(swingAngle * ScapulaWeight, -MaxScapulaSwing, MaxScapulaSwing);
-            limb.LastScapulaSwing = angle;
-            if (MathF.Abs(angle) > 1e-5f)
+            float alongNormal = float3.Dot(solvedDir, nrm);
+            float3 inPlane = solvedDir - nrm * alongNormal;
+            float inPlaneLen = inPlane.Length;
+            if (inPlaneLen > 1e-6f)
             {
-                float alongNormal = float3.Dot(solvedDir, nrm);
-                float3 inPlane = solvedDir - nrm * alongNormal;
-                float inPlaneLen = inPlane.Length;
-                if (inPlaneLen > 1e-6f)
-                {
-                    float3 rotated = FabrikSolver.RotateInPlane(inPlane / inPlaneLen, nrm, angle) * inPlaneLen
-                                     + nrm * alongNormal;
-                    WriteGlobalRotation(scapula, FabrikSolver.FromToRotation(solvedDir, rotated) * scapula.GlobalRotation);
-                    solvedDir = rotated.Normalized;
-                }
+                float3 rotated = FabrikSolver.RotateInPlane(inPlane / inPlaneLen, nrm, angle) * inPlaneLen
+                                 + nrm * alongNormal;
+                WriteGlobalRotation(scapula, FabrikSolver.FromToRotation(solvedDir, rotated) * scapula.GlobalRotation);
+                solvedDir = rotated.Normalized;
             }
         }
 
         solvedDir = upper.GlobalPosition - limb.Bones[limb.ChainStart - 1].GlobalPosition;
         return upper.GlobalPosition;
+    }
+
+    // radians the blade swings in the leg plane toward a paw at this offset, the leg solve and the crouch limit both use it
+    private float BladeSwing(ref LimbChain limb, float3 bladeToPaw)
+    {
+        float3 nrm = limb.RestPlaneNormal;
+        float3 restReach = limb.RestRootToEnd - nrm * float3.Dot(limb.RestRootToEnd, nrm);
+        float3 toGoal = bladeToPaw;
+        toGoal -= nrm * float3.Dot(toGoal, nrm);
+        if (restReach.LengthSquared > 1e-10f && toGoal.LengthSquared > 1e-10f)
+        {
+            float swingAngle = FabrikSolver.SignedAngle(restReach.Normalized, toGoal.Normalized, nrm);
+            return System.Math.Clamp(swingAngle * ScapulaWeight, -MaxScapulaSwing, MaxScapulaSwing);
+        }
+        return 0f;
+    }
+
+    // turn since rest of the nearest solved bone above, bones in between that nothing writes ride along with it
+    private floatQ CarriedTurn(Slot bone)
+    {
+        for (var at = bone.Parent; at != null; at = at.Parent)
+        {
+            if (_restRot.TryGetValue(at, out var rest))
+                return (at.GlobalRotation * rest.Inverse).Normalized;
+        }
+        return floatQ.Identity;
     }
 
     private static float3 RecoverPlaneNormal(float3[] joints, float3 root, float3 goalDir, float3 fallback)

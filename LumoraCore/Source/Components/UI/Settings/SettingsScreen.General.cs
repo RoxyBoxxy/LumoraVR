@@ -57,6 +57,10 @@ public sealed partial class SettingsScreen
             () => EngineSettings.ImperialUnits, v => EngineSettings.ImperialUnits = v,
             "Settings.Interface.ImperialUnits.Hint".AsLocale("Feet and inches instead of metres"));
 
+        // the page cards before the feedback rows, so the way to the team ends the page
+        Cards(path, MoreLabel);
+        BuildFeedbackRows(path);
+
         BuildVideoPage();
 
         BuildFavouriteRows();
@@ -90,6 +94,7 @@ public sealed partial class SettingsScreen
         Slider(path, "assetcache", "Settings.General.AssetCache".AsLocale("Asset Cache"), SettingsCatalog.AssetCacheGigabytes,
             () => EngineSettings.AssetCacheGigabytes, v => EngineSettings.AssetCacheGigabytes = (int)v, v => $"{(int)v} GB").DetailText =
             "Settings.General.AssetCache.Hint".AsLocale("Worlds and avatars you have seen stay on this device up to this size and load faster next time");
+        BuildCacheRows();
     }
 
     private static readonly LocaleText OffLabel = "Settings.Value.Off".AsLocale("Off");

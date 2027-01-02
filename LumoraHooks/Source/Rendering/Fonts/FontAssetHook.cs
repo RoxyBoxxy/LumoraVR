@@ -49,6 +49,7 @@ public sealed class FontAssetHook : AssetHook, IFontAssetHook
     private int _penY;
     private int _rowHeight;
     private int _cacheGeneration;
+    private int _atlasEpoch;
     // where this fonts glyphs are kept across hooks and sessions in FontGlyphCache, null till a font loads
     private string? _glyphKey;
 
@@ -60,7 +61,7 @@ public sealed class FontAssetHook : AssetHook, IFontAssetHook
     // no kerning here. a requested glyph gets queued, drawn there, blitted here -xlinka
     private bool _machineFont;
     private System.Collections.BitArray? _coverage;
-    private readonly HashSet<int> _queued = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<int, byte> _queued = new();
     private readonly System.Collections.Concurrent.ConcurrentQueue<Drawing> _drawn = new();
     private readonly object _drawGate = new();
 
@@ -68,6 +69,7 @@ public sealed class FontAssetHook : AssetHook, IFontAssetHook
     public TextureAsset? AtlasTexture => _atlasTexture;
     public int PixelRange => _msdfPixelRange;
     public int CacheGeneration => _cacheGeneration;
+    public int AtlasEpoch => _atlasEpoch;
 
     // whether the font has the codepoint at all, without drawing it
     internal bool HasGlyph(int codepoint)
@@ -77,16 +79,59 @@ public sealed class FontAssetHook : AssetHook, IFontAssetHook
         return _font != null && GetGlyphIndex(codepoint, _rasterSize) != 0;
     }
 
-    internal bool IsQueued(int codepoint) => _queued.Contains(codepoint);
+    internal bool IsQueued(int codepoint) => _queued.ContainsKey(codepoint);
+
+    public bool GlyphPending(int codepoint) => _queued.ContainsKey(codepoint);
+
+    // GLYPHS DRAWN IN THE BACKGROUND FOR AN ORDINARY FONT
+    // the same steps as RequestGlyph split in two: the font server's part on the glyph thread, the atlas part here on
+    // the main thread once a frame in the same order, so a glyph comes out exactly as a drawn-now one would. a reload
+    // moves _loadGen and drops whatever was drawn for the font before it -xlinka
+    private enum RawKind { Missing, BlankChar, Blank, NoImage, Drawn }
+
+    private sealed class Raw
+    {
+        public int Codepoint;
+        public int Gen;
+        public RawKind Kind;
+        public Vector2 Offset;
+        public float Advance;
+        public float CharAdvance;
+        public int Width;
+        public int Height;
+        public bool RegionRead;
+        public byte[] Rgba = Array.Empty<byte>();
+        public int RegionX;
+        public int RegionY;
+        public int RegionWidth;
+        public int RegionHeight;
+    }
+
+    private readonly System.Collections.Concurrent.ConcurrentQueue<Raw> _raws = new();
+    private int _loadGen;
+    private int _landingQueued;
+    private const int LandedPerFrame = 64;
+    private static readonly System.Collections.Concurrent.ConcurrentQueue<FontAssetHook> Landing = new();
+    private static int _pumpStarted;
+
+    // kerning per codepoint pair at _rasterSize, the font server's answer kept so shaping doesn't wait on a glyph being
+    // drawn on the glyph thread with the same font
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, float> _kerning = new();
 
     public void LoadFromFile(string path, int face = 0)
     {
-        if (_ownsFont) _font?.Dispose();
-        _font = null;
+        lock (_drawGate)
+        {
+            if (_ownsFont) _font?.Dispose();
+            _font = null;
+            _loadGen++;
+        }
+        _kerning.Clear();
         _fontPath = path;
         _ownsFont = false;
         _glyphKey = null;
         _glyphs.Clear();
+        ForgetClusters();
         ResetAtlas();
         _machineFont = SystemFontFallback.IsFace(path);
         _coverage = null;
@@ -108,6 +153,7 @@ public sealed class FontAssetHook : AssetHook, IFontAssetHook
                 RequireDistanceField();
                 ConfigureMsdf();
                 _glyphKey = FontGlyphCache.KeyFor(resPath!, _rasterSize, _msdfPixelRange, _msdfIntended);
+                WarmKeptGlyphs(resPath!);
                 return;
             }
             GD.PrintErr($"FontAssetHook: ResourceLoader.Load returned null for '{resPath}'");
@@ -162,12 +208,18 @@ public sealed class FontAssetHook : AssetHook, IFontAssetHook
     // dynamic fonts only, TrueType OpenType WOFF. a bitmap font is a text file plus pictures with no single blob -xlinka
     public void LoadFromData(byte[] data, string name)
     {
-        if (_ownsFont) _font?.Dispose();
-        _font = null;
+        lock (_drawGate)
+        {
+            if (_ownsFont) _font?.Dispose();
+            _font = null;
+            _loadGen++;
+        }
+        _kerning.Clear();
         _fontPath = name;
         _ownsFont = false;
         _glyphKey = null;
         _glyphs.Clear();
+        ForgetClusters();
         ResetAtlas();
 
         if (data == null || data.Length == 0)
@@ -219,19 +271,94 @@ public sealed class FontAssetHook : AssetHook, IFontAssetHook
     // resource -xlinka
     private void RequireDistanceField()
     {
-        if (_font == null || (_font.MultichannelSignedDistanceField && _font.MsdfPixelRange >= DistanceRange))
+        if (_font == null || HasDistanceField(_font))
             return;
         if (_font.Duplicate() is not FontFile copy)
             return;
-        copy.MultichannelSignedDistanceField = true;
-        copy.MsdfPixelRange = DistanceRange;
-        copy.MsdfSize = DistanceEm;
+        ForceDistanceField(copy);
         _font = copy;
         _ownsFont = true;
     }
 
+    private static bool HasDistanceField(FontFile font) => font.MultichannelSignedDistanceField && font.MsdfPixelRange >= DistanceRange;
+
+    private static void ForceDistanceField(FontFile font)
+    {
+        font.MultichannelSignedDistanceField = true;
+        font.MsdfPixelRange = DistanceRange;
+        font.MsdfSize = DistanceEm;
+    }
+
+    // A BUNDLED FONT'S COMMON GLYPHS ARE KEPT BEFORE A PANEL NEEDS THEM
+    // a fresh install or a new build keeps none, and the first panel to measure its text drew every letter on the main
+    // thread, about 70 ms the frame the first-run question opens. the glyph thread draws them while it has nothing
+    // else, on its own load of the font so the main thread never waits on the shared one, and keeps each exactly as a
+    // landed glyph is kept. once per font -xlinka
+    private const int FirstCommon = 0x20;
+    private const int LastCommon = 0x7E;
+    private static readonly HashSet<string> Warming = new();
+
+    private void WarmKeptGlyphs(string path)
+    {
+        if (_glyphKey is not { } key)
+            return;
+        lock (Warming)
+        {
+            if (!Warming.Add(key))
+                return;
+        }
+        var warm = new KeptWarm(path, key, _rasterSize);
+        for (int codepoint = FirstCommon; codepoint <= LastCommon; codepoint++)
+            FallbackRasterizer.Warm(warm, codepoint);
+    }
+
+    internal sealed class KeptWarm
+    {
+        private readonly string _path;
+        private readonly string _key;
+        private readonly int _rasterSize;
+        private int _left = LastCommon - FirstCommon + 1;
+        private FontFile? _font;
+        private bool _loaded;
+
+        internal KeptWarm(string path, string key, int rasterSize)
+        {
+            _path = path;
+            _key = key;
+            _rasterSize = rasterSize;
+        }
+
+        // glyph thread only. the font is loaded the first time a glyph isn't kept yet and let go after the last
+        internal void Draw(int codepoint)
+        {
+            try
+            {
+                if (FontGlyphCache.TryGet(_key, codepoint, out _))
+                    return;
+                if (!_loaded)
+                {
+                    _loaded = true;
+                    _font = ResourceLoader.Load<FontFile>(_path, cacheMode: ResourceLoader.CacheMode.Ignore);
+                    if (_font != null && !HasDistanceField(_font))
+                        ForceDistanceField(_font);
+                }
+                if (_font != null && KeptFrom(DrawRaw(_font, _rasterSize, codepoint), _font, _rasterSize) is { } glyph)
+                    FontGlyphCache.Put(_key, codepoint, glyph);
+            }
+            finally
+            {
+                if (--_left == 0)
+                {
+                    _font?.Dispose();
+                    _font = null;
+                }
+            }
+        }
+    }
+
     private void ConfigureMsdf()
     {
+        _atlasEpoch++;
         _msdfDetermined = false;
         _isMsdf = false;
         if (_font == null)
@@ -335,7 +462,7 @@ public sealed class FontAssetHook : AssetHook, IFontAssetHook
 
         if (_machineFont)
         {
-            if (_queued.Add(codepoint))
+            if (_queued.TryAdd(codepoint, 0))
                 FallbackRasterizer.Queue(this, codepoint);
             return;
         }
@@ -410,6 +537,200 @@ public sealed class FontAssetHook : AssetHook, IFontAssetHook
         StoreDrawnGlyph(codepoint, advance.X, glyphOffset.X, glyphOffset.Y, width, height, dstX, dstY);
     }
 
+    // a glyph this font has or had kept lands now, anything else is drawn on the glyph thread. the font server isn't
+    // touched here, a glyph it lacks is found out there too
+    public void RequestGlyphInBackground(int codepoint, float displaySize)
+    {
+        if (_font == null || _glyphs.ContainsKey(codepoint))
+            return;
+        if (_machineFont)
+        {
+            RequestGlyph(codepoint, displaySize);
+            return;
+        }
+        EnsureAtlas();
+        if (_glyphKey != null && FontGlyphCache.TryGet(_glyphKey, codepoint, out var kept))
+        {
+            PlaceKeptGlyph(codepoint, kept);
+            return;
+        }
+        if (_queued.TryAdd(codepoint, 0))
+            FallbackRasterizer.Queue(this, codepoint);
+    }
+
+    // glyph thread, RequestGlyph's font server calls for one queued glyph
+    private Raw DrawRaw(int codepoint)
+    {
+        int gen = _loadGen;
+        var raw = DrawRaw(_font, _rasterSize, codepoint);
+        raw.Gen = gen;
+        return raw;
+    }
+
+    private static Raw DrawRaw(FontFile? font, int rasterSize, int codepoint)
+    {
+        var raw = new Raw { Codepoint = codepoint };
+        int glyphIndex = font == null ? 0 : GlyphOf(font, rasterSize, codepoint);
+        if (font == null || glyphIndex == 0)
+        {
+            raw.Kind = codepoint != '?' || font == null ? RawKind.Missing : RawKind.BlankChar;
+            if (font != null)
+                raw.CharAdvance = CharWidth(font, codepoint, rasterSize);
+            return raw;
+        }
+        var sizeKey = new Vector2I(rasterSize, 0);
+        font.RenderGlyph(0, sizeKey, glyphIndex);
+        raw.Offset = font.GetGlyphOffset(0, sizeKey, glyphIndex);
+        raw.Advance = font.GetGlyphAdvance(0, rasterSize, glyphIndex).X;
+        if (raw.Advance <= 0f)
+            raw.CharAdvance = CharWidth(font, codepoint, rasterSize);
+        var sourceRect = font.GetGlyphUVRect(0, sizeKey, glyphIndex);
+        int textureIndex = font.GetGlyphTextureIdx(0, sizeKey, glyphIndex);
+        raw.Width = Math.Max(0, (int)Math.Ceiling(sourceRect.Size.X));
+        raw.Height = Math.Max(0, (int)Math.Ceiling(sourceRect.Size.Y));
+        if (raw.Width == 0 || raw.Height == 0)
+        {
+            raw.Kind = RawKind.Blank;
+            return raw;
+        }
+        var sourceImage = font.GetTextureImage(0, sizeKey, textureIndex);
+        if (sourceImage == null)
+        {
+            raw.Kind = RawKind.NoImage;
+            return raw;
+        }
+        raw.Kind = RawKind.Drawn;
+        raw.RegionRead = ReadGlyphRegion(sourceImage, sourceRect, raw.Width, raw.Height, out raw.Rgba, out raw.RegionX, out raw.RegionY,
+            out raw.RegionWidth, out raw.RegionHeight);
+        return raw;
+    }
+
+    // a blank's advance as StoreBlankGlyph would work it out, read on the glyph thread so landing never calls the font
+    private static float BlankAdvance(Raw raw) => raw.Advance > 0f ? raw.Advance : raw.CharAdvance;
+
+    // the glyph LandRaws keeps for a raw, null where it keeps none. a blank's advance worked out as StoreBlankGlyph does
+    private static FontGlyphCache.Glyph? KeptFrom(Raw raw, FontFile font, int rasterSize)
+    {
+        switch (raw.Kind)
+        {
+            case RawKind.Missing:
+                return new FontGlyphCache.Glyph { Kind = FontGlyphCache.Missing };
+            case RawKind.BlankChar:
+            case RawKind.Blank:
+                float advance = BlankAdvance(raw);
+                if (advance <= 0f)
+                    advance = CharWidth(font, raw.Codepoint, rasterSize);
+                if (advance <= 0f)
+                    advance = rasterSize * 0.5f;
+                return new FontGlyphCache.Glyph { Kind = FontGlyphCache.Blank, Advance = advance };
+            case RawKind.Drawn when raw.RegionRead:
+                return new FontGlyphCache.Glyph
+                {
+                    Kind = FontGlyphCache.Drawn,
+                    Advance = raw.Advance,
+                    OffsetX = raw.Offset.X,
+                    OffsetY = raw.Offset.Y,
+                    Width = raw.Width,
+                    Height = raw.Height,
+                    RegionX = raw.RegionX,
+                    RegionY = raw.RegionY,
+                    RegionWidth = raw.RegionWidth,
+                    RegionHeight = raw.RegionHeight,
+                    Pixels = raw.Rgba,
+                };
+            default:
+                return null;
+        }
+    }
+
+    // main thread, RequestGlyph's atlas steps for each landed glyph in its order
+    private void LandRaws(int most)
+    {
+        LandClusters();
+        for (int i = 0; i < most && _raws.TryDequeue(out var raw); i++)
+        {
+            int codepoint = raw.Codepoint;
+            _queued.TryRemove(codepoint, out _);
+            if (raw.Gen != _loadGen || _font == null || _glyphs.ContainsKey(codepoint))
+                continue;
+            EnsureAtlas();
+            switch (raw.Kind)
+            {
+                case RawKind.Missing:
+                    Lumora.Core.Logging.Logger.Debug($"FontAssetHook: no glyph for U+{codepoint:X4} in '{_fontPath}'");
+                    StoreMissingGlyph(codepoint);
+                    Keep(codepoint, new FontGlyphCache.Glyph { Kind = FontGlyphCache.Missing });
+                    break;
+                case RawKind.BlankChar:
+                case RawKind.Blank:
+                    StoreBlankGlyph(codepoint, BlankAdvance(raw));
+                    Keep(codepoint, new FontGlyphCache.Glyph { Kind = FontGlyphCache.Blank, Advance = _glyphs[codepoint].Metrics.Advance });
+                    break;
+                case RawKind.NoImage:
+                    // drawn-now reserves its room before it finds no picture, the room stays taken the same way
+                    Reserve(raw.Width, raw.Height, out _, out _);
+                    StoreBlankGlyph(codepoint, BlankAdvance(raw));
+                    break;
+                default:
+                    if (!Reserve(raw.Width, raw.Height, out int dstX, out int dstY))
+                    {
+                        StoreBlankGlyph(codepoint, BlankAdvance(raw));
+                        break;
+                    }
+                    if (raw.RegionRead)
+                    {
+                        BlitGlyph(raw.Rgba, raw.RegionWidth, raw.RegionHeight, dstX + raw.RegionX, dstY + raw.RegionY);
+                        Keep(codepoint, new FontGlyphCache.Glyph
+                        {
+                            Kind = FontGlyphCache.Drawn,
+                            Advance = raw.Advance,
+                            OffsetX = raw.Offset.X,
+                            OffsetY = raw.Offset.Y,
+                            Width = raw.Width,
+                            Height = raw.Height,
+                            RegionX = raw.RegionX,
+                            RegionY = raw.RegionY,
+                            RegionWidth = raw.RegionWidth,
+                            RegionHeight = raw.RegionHeight,
+                            Pixels = raw.Rgba,
+                        });
+                    }
+                    ScheduleUpload();
+                    StoreDrawnGlyph(codepoint, raw.Advance, raw.Offset.X, raw.Offset.Y, raw.Width, raw.Height, dstX, dstY);
+                    break;
+            }
+        }
+    }
+
+    // glyph thread: a hook with glyphs waiting goes in the landing line once, the main thread empties it each frame
+    private void NoteLanding()
+    {
+        if (System.Threading.Interlocked.Exchange(ref _landingQueued, 1) == 0)
+            Landing.Enqueue(this);
+        if (System.Threading.Interlocked.Exchange(ref _pumpStarted, 1) == 0)
+            Callable.From(StartLanding).CallDeferred();
+    }
+
+    private static void StartLanding()
+    {
+        if (global::Godot.Engine.GetMainLoop() is SceneTree tree)
+            tree.ProcessFrame += LandAll;
+        else
+            System.Threading.Volatile.Write(ref _pumpStarted, 0);
+    }
+
+    private static void LandAll()
+    {
+        int hooks = Landing.Count;
+        for (int i = 0; i < hooks && Landing.TryDequeue(out var hook); i++)
+        {
+            System.Threading.Volatile.Write(ref hook._landingQueued, 0);
+            hook.LandRaws(LandedPerFrame);
+            if (!hook._raws.IsEmpty)
+                hook.NoteLanding();
+        }
+    }
+
     private void Keep(int codepoint, FontGlyphCache.Glyph glyph)
     {
         if (_glyphKey != null)
@@ -419,6 +740,22 @@ public sealed class FontAssetHook : AssetHook, IFontAssetHook
     // fallback thread, the font servers part of one queued glyph handed back in the glyph caches own format
     internal void RenderQueued(int codepoint)
     {
+        if (!_machineFont)
+        {
+            Raw raw;
+            try
+            {
+                lock (_drawGate)
+                    raw = DrawRaw(codepoint);
+            }
+            catch (Exception)
+            {
+                raw = new Raw { Codepoint = codepoint, Gen = _loadGen, Kind = RawKind.Missing };
+            }
+            _raws.Enqueue(raw);
+            NoteLanding();
+            return;
+        }
         FontGlyphCache.Glyph glyph;
         try
         {
@@ -435,7 +772,7 @@ public sealed class FontAssetHook : AssetHook, IFontAssetHook
     private FontGlyphCache.Glyph DrawOffThread(int codepoint)
     {
         var font = _font;
-        int glyphIndex = font == null ? 0 : font.GetGlyphIndex(_rasterSize, codepoint, 0);
+        int glyphIndex = font == null ? 0 : GlyphOf(font, _rasterSize, codepoint);
         if (font == null || glyphIndex == 0)
             return new FontGlyphCache.Glyph { Kind = FontGlyphCache.Missing };
 
@@ -444,7 +781,7 @@ public sealed class FontAssetHook : AssetHook, IFontAssetHook
         var offset = font.GetGlyphOffset(0, sizeKey, glyphIndex);
         float advance = font.GetGlyphAdvance(0, _rasterSize, glyphIndex).X;
         if (advance <= 0f)
-            advance = font.GetCharSize(codepoint, _rasterSize).X;
+            advance = CharWidth(font, codepoint, _rasterSize);
         if (advance <= 0f)
             advance = _rasterSize * 0.5f;
         var sourceRect = font.GetGlyphUVRect(0, sizeKey, glyphIndex);
@@ -476,9 +813,10 @@ public sealed class FontAssetHook : AssetHook, IFontAssetHook
     // main thread once a frame, whatever the fallback thread finished goes into the atlas
     internal void ApplyDrawn(int most)
     {
+        LandClusters();
         for (int i = 0; i < most && _drawn.TryDequeue(out var drawing); i++)
         {
-            _queued.Remove(drawing.Codepoint);
+            _queued.TryRemove(drawing.Codepoint, out _);
             if (_font == null || _glyphs.ContainsKey(drawing.Codepoint))
                 continue;
             if (drawing.Glyph.Kind == FontGlyphCache.Missing)
@@ -528,7 +866,15 @@ public sealed class FontAssetHook : AssetHook, IFontAssetHook
             height / (float)_atlasSize
         );
 
-        _glyphs[codepoint] = new GlyphEntry(metrics, uv, Missing: false);
+        Store(codepoint, new GlyphEntry(metrics, uv, Missing: false));
+    }
+
+    // a glyph the atlas already drew coming back different moves the epoch, a new one doesn't -xlinka
+    private void Store(int codepoint, GlyphEntry entry)
+    {
+        if (_glyphs.TryGetValue(codepoint, out var was) && !was.Missing)
+            _atlasEpoch++;
+        _glyphs[codepoint] = entry;
         _cacheGeneration++;
     }
 
@@ -575,18 +921,18 @@ public sealed class FontAssetHook : AssetHook, IFontAssetHook
             return 0f;
         }
 
-        int left = GetGlyphIndex(leftCodepoint, _rasterSize);
-        int right = GetGlyphIndex(rightCodepoint, _rasterSize);
-        if (left == 0 || right == 0)
+        long pair = ((long)leftCodepoint << 32) | (uint)rightCodepoint;
+        if (!_kerning.TryGetValue(pair, out float kern))
         {
-            return 0f;
+            int left = GetGlyphIndex(leftCodepoint, _rasterSize);
+            int right = GetGlyphIndex(rightCodepoint, _rasterSize);
+            // kerning is queried at _rasterSize and scaled like metrics but comes back in 26.6 fixed point, 64ths of a
+            // pixel, not pixels like the advances, typical
+            // monospace fonts have no kern table, only proportional faces show it -xlinka
+            kern = left == 0 || right == 0 ? 0f : _font.GetKerning(0, _rasterSize, new Vector2I(left, right)).X / 64f;
+            _kerning[pair] = kern;
         }
-
-        // kerning is queried at _rasterSize and scaled like metrics but comes back in 26.6 fixed point, 64ths of a
-        // pixel, not pixels like the advances, typical
-        // monospace fonts have no kern table, only proportional faces show it -xlinka
-        var kerning = _font.GetKerning(0, _rasterSize, new Vector2I(left, right));
-        return kerning.X / 64f * displaySize / _rasterSize;
+        return kern * displaySize / _rasterSize;
     }
 
     public override void Unload()
@@ -595,13 +941,17 @@ public sealed class FontAssetHook : AssetHook, IFontAssetHook
         {
             if (_ownsFont) _font?.Dispose();
             _font = null;
+            _loadGen++;
         }
         _queued.Clear();
+        _kerning.Clear();
+        ForgetClusters();
         _ownsFont = false;
         _atlasTexture?.Unload();
         _atlasTexture = null;
         _atlasPixels = null;
         _glyphs.Clear();
+        _atlasEpoch++;
     }
 
     private int GetGlyphIndex(int codepoint, int pixelSize)
@@ -611,14 +961,19 @@ public sealed class FontAssetHook : AssetHook, IFontAssetHook
             return 0;
         }
 
-        return _font.GetGlyphIndex(pixelSize, codepoint, 0);
+        return GlyphOf(_font, pixelSize, codepoint);
     }
+
+    // a cluster key carries the glyph id as -1 - id, see TryGetCluster
+    private static int GlyphOf(FontFile font, int pixelSize, int key) => key < 0 ? -1 - key : font.GetGlyphIndex(pixelSize, key, 0);
+
+    private static float CharWidth(FontFile font, int key, int pixelSize) => key < 0 ? 0f : font.GetCharSize(key, pixelSize).X;
 
     private void StoreBlankGlyph(int codepoint, float advance = 0f)
     {
         if (_font != null && advance <= 0f)
         {
-            advance = _font.GetCharSize(codepoint, _rasterSize).X;
+            advance = CharWidth(_font, codepoint, _rasterSize);
         }
 
         if (advance <= 0f)
@@ -626,18 +981,16 @@ public sealed class FontAssetHook : AssetHook, IFontAssetHook
             advance = _rasterSize * 0.5f;
         }
 
-        _glyphs[codepoint] = new GlyphEntry(
+        Store(codepoint, new GlyphEntry(
             new GlyphMetrics { Advance = advance, Offset = float2.Zero, Size = float2.Zero },
             MathRect.Zero,
             Missing: false
-        );
-        _cacheGeneration++;
+        ));
     }
 
     private void StoreMissingGlyph(int codepoint)
     {
-        _glyphs[codepoint] = new GlyphEntry(default, MathRect.Zero, Missing: true);
-        _cacheGeneration++;
+        Store(codepoint, new GlyphEntry(default, MathRect.Zero, Missing: true));
     }
 
     private void EnsureAtlas()
@@ -660,6 +1013,7 @@ public sealed class FontAssetHook : AssetHook, IFontAssetHook
         _penY = Padding;
         _rowHeight = 0;
         _cacheGeneration++;
+        _atlasEpoch++;
         UploadAtlas();
     }
 
@@ -713,6 +1067,7 @@ public sealed class FontAssetHook : AssetHook, IFontAssetHook
             _glyphs[codepoint] = entry with { UVRect = new MathRect(uv.x * scale, uv.y * scale, uv.width * scale, uv.height * scale) };
         }
         _cacheGeneration++;
+        _atlasEpoch++;
         ScheduleUpload();
         Lumora.Core.Logging.Logger.Debug($"FontAssetHook: atlas for '{_fontPath}' grew to {size} ({_glyphs.Count} glyphs)");
     }
@@ -809,4 +1164,102 @@ public sealed class FontAssetHook : AssetHook, IFontAssetHook
     }
 
     private readonly record struct GlyphEntry(GlyphMetrics Metrics, MathRect UVRect, bool Missing);
+
+    // EMOJI CLUSTERS
+    // shaped by the font server on the glyph thread like a machine font's glyphs, the answer lands on the main thread.
+    // 0 = this font doesn't make one glyph of it. the glyph itself then goes through the usual glyph steps under its
+    // key, -1 - glyph id -xlinka
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _clusters = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _shaping = new();
+    private readonly System.Collections.Concurrent.ConcurrentQueue<(string Cluster, int Glyph, int Gen)> _shaped = new();
+
+    public bool TryGetCluster(string cluster, out int key)
+    {
+        if (_clusters.TryGetValue(cluster, out int glyph) && glyph > 0)
+        {
+            key = -1 - glyph;
+            return true;
+        }
+        key = 0;
+        return false;
+    }
+
+    public bool ClusterPending(string cluster) => _shaping.ContainsKey(cluster);
+
+    public void RequestCluster(string cluster)
+    {
+        if (_font == null || _clusters.ContainsKey(cluster) || !_shaping.TryAdd(cluster, 0))
+            return;
+        FallbackRasterizer.QueueCluster(this, cluster);
+    }
+
+    // glyph thread
+    internal void ShapeQueued(string cluster)
+    {
+        int gen = _loadGen;
+        int glyph;
+        try
+        {
+            lock (_drawGate)
+                glyph = ShapeCluster(_font, _rasterSize, cluster);
+        }
+        catch (Exception)
+        {
+            glyph = 0;
+        }
+        _shaped.Enqueue((cluster, glyph, gen));
+        if (!_machineFont)
+            NoteLanding();
+    }
+
+    // one glyph only when the whole cluster shapes into a single glyph of this font with width. joiners and
+    // variation selectors come out zero wide and don't count, a missing glyph or a second one with width fails it
+    private static int ShapeCluster(FontFile? font, int size, string cluster)
+    {
+        if (font == null)
+            return 0;
+        var server = TextServerManager.GetPrimaryInterface();
+        if (server == null || !server.HasFeature(TextServer.Feature.Shaping))
+            return 0;
+        var shaped = server.CreateShapedText();
+        try
+        {
+            if (!server.ShapedTextAddString(shaped, cluster, font.GetRids(), size) || !server.ShapedTextShape(shaped))
+                return 0;
+            int found = 0;
+            foreach (var entry in server.ShapedTextGetGlyphs(shaped))
+            {
+                if (entry["advance"].AsSingle() <= 0f)
+                    continue;
+                int index = entry["index"].AsInt32();
+                if (index == 0 || found != 0)
+                    return 0;
+                found = index;
+            }
+            return found;
+        }
+        finally
+        {
+            server.FreeRid(shaped);
+        }
+    }
+
+    // main thread, a landed answer bumps the generation so the texts waiting on it look again
+    private void LandClusters()
+    {
+        while (_shaped.TryDequeue(out var done))
+        {
+            _shaping.TryRemove(done.Cluster, out _);
+            if (done.Gen != _loadGen || _font == null)
+                continue;
+            _clusters[done.Cluster] = done.Glyph;
+            _cacheGeneration++;
+        }
+    }
+
+    private void ForgetClusters()
+    {
+        _clusters.Clear();
+        _shaping.Clear();
+    }
 }

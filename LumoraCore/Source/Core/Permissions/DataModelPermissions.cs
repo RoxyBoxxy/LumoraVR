@@ -426,9 +426,13 @@ public sealed class DataModelPermissionController
         var user = group?.Slot?.ActiveUserRoot?.ActiveUser;
         if (group == null || user == null || user.IsDestroyed)
             return true;
-        return _engine.AllowsDomain(user, DataModelPermissionDomain.Script)
-            || !group.AllMadeBy(b => RefIDConstants.IsValidUserByte(b) && user.HoldsByte(b));
+        return _engine.AllowsDomain(user, DataModelPermissionDomain.Script) || !AllMadeInBytesOf(group, user);
     }
+
+    // its own method so the lambda's closure is only built when this last test runs. inside AllowsScriptsFor the
+    // compiler built it on entry, for every script group's check every frame, the early returns too -xlinka
+    private static bool AllMadeInBytesOf(Scripting.ScriptNodeGroup group, User user)
+        => group.AllMadeBy(b => RefIDConstants.IsValidUserByte(b) && user.HoldsByte(b));
 
     // grabbing what isnt theirs. own things, made in their byte, always come along
     public bool AllowsGrabOf(User? user, Slot? slot)
@@ -482,8 +486,8 @@ public sealed class DataModelPermissionController
             var actor = sender ?? PermissionEngine.CurrentActor ?? _world.LocalUser;
             if (!PermissionEngine.InSystemBypass && Enabled && _world.State == World.WorldState.Running
                 && (sender == null || _world.IsAuthority) && actor != null
-                && Security.ItemSeals.JudgeEdit(parent, actor,
-                    sender == null ? PermissionEngine.CurrentControlUserFor(_world) as User : null, below: false, out _)
+                && Security.ItemSeals.JudgePlacing(placed, parent, actor,
+                    sender == null ? PermissionEngine.CurrentControlUserFor(_world) as User : null, out _)
                     == Security.SealVerdict.Refused)
                 return false;
             return _engine.AllowsPlacingUnder(sender, placed, parent, isNetwork: sender != null);

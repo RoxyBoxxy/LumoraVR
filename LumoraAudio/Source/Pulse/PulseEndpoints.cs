@@ -15,6 +15,7 @@ public static class PulseEndpoints
 
     internal const string ApplicationName = "LumoraVR";
     internal const string StreamName = "Stream audio";
+    internal const string StreamOutName = "Stream sound";
 
     // warnings and the server line go here, the audio lib has no logger of its own
     public static Action<string>? Warn { get; set; }
@@ -100,6 +101,52 @@ public static class PulseEndpoints
         }
     }
 
+    private static readonly IReadOnlyDictionary<string, string> NoLabels = new Dictionary<string, string>();
+
+    // the servers own description of every output and input, keyed by the device name the lists carry. empty when
+    // theres no server. blocks for a few round trips so keep it off anything drawing
+    public static IReadOnlyDictionary<string, string> DeviceLabels()
+    {
+        if (!OperatingSystem.IsLinux() || OperatingSystem.IsAndroid())
+            return NoLabels;
+        var api = PulseApi.System;
+        return api != null ? DeviceLabels(api) : NoLabels;
+    }
+
+    internal static IReadOnlyDictionary<string, string> DeviceLabels(PulseApi api)
+    {
+        var labels = new Dictionary<string, string>(StringComparer.Ordinal);
+        try
+        {
+            using var connection = PulseConnection.Open(api, ApplicationName, 1500, null, out _);
+            if (connection == null)
+                return labels;
+            var sinks = connection.ListSinks(1000, null);
+            if (sinks != null)
+            {
+                foreach (var (name, description) in sinks)
+                    Label(labels, name, description);
+            }
+            var sources = connection.ListSources(1000, null);
+            if (sources != null)
+            {
+                foreach (var source in sources)
+                    Label(labels, source.Name, source.Description);
+            }
+        }
+        catch (Exception ex)
+        {
+            Report("could not read the device descriptions: " + ex.Message);
+        }
+        return labels;
+    }
+
+    private static void Label(Dictionary<string, string> labels, string name, string description)
+    {
+        if (!string.IsNullOrEmpty(name) && !string.IsNullOrWhiteSpace(description))
+            labels[name] = description.Trim();
+    }
+
     // the server's default sink, which is where our own output goes on "Default"
     // blocks for a round trip so never call it from the main thread. null when unknown
     public static string? DefaultSinkName()
@@ -121,5 +168,42 @@ public static class PulseEndpoints
         {
             return null;
         }
+    }
+
+    // every sink a copy of the sound can be played into, by sink name with the servers description to show. empty
+    // without a server or a lib that can play. blocks for a few round trips so keep it off anything drawing
+    public static IReadOnlyList<Wasapi.AudioOutputEndpoint> EnumerateOutputs()
+    {
+        if (!OperatingSystem.IsLinux() || OperatingSystem.IsAndroid() || PulseApi.System is not { HasPlayback: true } api)
+            return Array.Empty<Wasapi.AudioOutputEndpoint>();
+        try
+        {
+            using var connection = PulseConnection.Open(api, ApplicationName, 1500, null, out _);
+            var sinks = connection?.ListSinks(1000, null);
+            if (connection == null || sinks == null)
+                return Array.Empty<Wasapi.AudioOutputEndpoint>();
+            string? fallback = connection.ServerInfo(1000, null)?.DefaultSinkName;
+            var found = new List<Wasapi.AudioOutputEndpoint>(sinks.Count);
+            foreach (var (name, description) in sinks)
+            {
+                if (!string.IsNullOrEmpty(name))
+                    found.Add(new Wasapi.AudioOutputEndpoint(name, string.IsNullOrWhiteSpace(description) ? name : description.Trim(),
+                        string.Equals(name, fallback, StringComparison.Ordinal)));
+            }
+            return found;
+        }
+        catch (Exception ex)
+        {
+            Report("could not list the outputs: " + ex.Message);
+            return Array.Empty<Wasapi.AudioOutputEndpoint>();
+        }
+    }
+
+    // a copy of the sound into one sink, null where nothing can play
+    public static IAudioDeviceOutput? OpenOutput(string sink, string? name = null)
+    {
+        if (string.IsNullOrEmpty(sink) || !OperatingSystem.IsLinux() || OperatingSystem.IsAndroid() || PulseApi.System is not { HasPlayback: true } api)
+            return null;
+        return new PulsePlaybackOutput(api, sink, name ?? sink);
     }
 }

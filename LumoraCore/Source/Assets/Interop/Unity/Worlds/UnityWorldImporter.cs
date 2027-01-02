@@ -81,10 +81,14 @@ public static class UnityWorldImporter
 
             // the behaviours that came with their script files, read while the scene's files are still open
             var scripts = await Task.Run(() => UnityWorldScripts.Harvest(archive, scene, ScriptEnvironment.Registry, createCloudVariables), cancel).ConfigureAwait(false);
+            var post = await Task.Run(() => UnityWorldPost.Read(archive, scene), cancel).ConfigureAwait(false);
+            await UnityWorldPostBuild.StoreAsync(post, localDB).ConfigureAwait(false);
+            result.Notes.AddRange(UnityWorldPostBuild.Notes(post));
             scene.ReleaseSource(stats, scripts.Carried);
 
             watch.Restart();
             var extraTextures = new List<(string, bool)>();
+            extraTextures.AddRange(UnityWorldPost.Pictures(post).Select(guid => (guid, false)));
             foreach (var terrain in terrains)
                 extraTextures.AddRange(terrain.TexturesWanted());
             extraTextures.AddRange(scripts.WantedTextures.Select(guid => (guid, false)));
@@ -146,6 +150,7 @@ public static class UnityWorldImporter
                 SceneAmbient = UnityWorldSky.ReadAmbient(archive, file),
                 Lightmaps = lightmaps,
                 AuthorBakeFlags = authorBake,
+                Post = post,
             };
             watch.Restart();
             var world = target.World;

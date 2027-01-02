@@ -103,6 +103,99 @@ public static class EngineSettings
         set => SetValue(ref _gripPressure, SettingsCatalog.GripPressure.Clamp(value));
     }
 
+    // hand calibration offset, metres and degrees. read live by the hand socket and the OffsetMiddleMan.
+    // machine-local like tracker smoothing (not in AccountKeys): tied to this headset/controllers -lillypk
+    private static bool _handOffsetOn;
+    public static bool HandOffsetOn
+    {
+        get => _handOffsetOn;
+        set => SetValue(ref _handOffsetOn, value);
+    }
+
+    private static float _handOffsetPosX, _handOffsetPosY, _handOffsetPosZ;
+    public static float HandOffsetPosX
+    {
+        get => _handOffsetPosX;
+        set => SetValue(ref _handOffsetPosX, SettingsCatalog.HandOffsetPosition.Clamp(value));
+    }
+
+    public static float HandOffsetPosY
+    {
+        get => _handOffsetPosY;
+        set => SetValue(ref _handOffsetPosY, SettingsCatalog.HandOffsetPosition.Clamp(value));
+    }
+
+    public static float HandOffsetPosZ
+    {
+        get => _handOffsetPosZ;
+        set => SetValue(ref _handOffsetPosZ, SettingsCatalog.HandOffsetPosition.Clamp(value));
+    }
+
+    private static float _handOffsetPitch, _handOffsetYaw, _handOffsetRoll;
+    public static float HandOffsetPitch
+    {
+        get => _handOffsetPitch;
+        set => SetValue(ref _handOffsetPitch, SettingsCatalog.HandOffsetRotation.Clamp(value));
+    }
+
+    public static float HandOffsetYaw
+    {
+        get => _handOffsetYaw;
+        set => SetValue(ref _handOffsetYaw, SettingsCatalog.HandOffsetRotation.Clamp(value));
+    }
+
+    public static float HandOffsetRoll
+    {
+        get => _handOffsetRoll;
+        set => SetValue(ref _handOffsetRoll, SettingsCatalog.HandOffsetRotation.Clamp(value));
+    }
+
+    // laser calibration offset on top of the hand offset, applied at the beam anchor only -lillypk
+    private static bool _laserOffsetOn;
+    public static bool LaserOffsetOn
+    {
+        get => _laserOffsetOn;
+        set => SetValue(ref _laserOffsetOn, value);
+    }
+
+    private static float _laserOffsetPosX, _laserOffsetPosY, _laserOffsetPosZ;
+    public static float LaserOffsetPosX
+    {
+        get => _laserOffsetPosX;
+        set => SetValue(ref _laserOffsetPosX, SettingsCatalog.LaserOffsetPosition.Clamp(value));
+    }
+
+    public static float LaserOffsetPosY
+    {
+        get => _laserOffsetPosY;
+        set => SetValue(ref _laserOffsetPosY, SettingsCatalog.LaserOffsetPosition.Clamp(value));
+    }
+
+    public static float LaserOffsetPosZ
+    {
+        get => _laserOffsetPosZ;
+        set => SetValue(ref _laserOffsetPosZ, SettingsCatalog.LaserOffsetPosition.Clamp(value));
+    }
+
+    private static float _laserOffsetPitch, _laserOffsetYaw, _laserOffsetRoll;
+    public static float LaserOffsetPitch
+    {
+        get => _laserOffsetPitch;
+        set => SetValue(ref _laserOffsetPitch, SettingsCatalog.LaserOffsetRotation.Clamp(value));
+    }
+
+    public static float LaserOffsetYaw
+    {
+        get => _laserOffsetYaw;
+        set => SetValue(ref _laserOffsetYaw, SettingsCatalog.LaserOffsetRotation.Clamp(value));
+    }
+
+    public static float LaserOffsetRoll
+    {
+        get => _laserOffsetRoll;
+        set => SetValue(ref _laserOffsetRoll, SettingsCatalog.LaserOffsetRotation.Clamp(value));
+    }
+
     // m/s, noclip module only
     private static float _noclipSpeed = 6f;
     public static float NoclipSpeed
@@ -788,6 +881,15 @@ public static class EngineSettings
     }
 
     // this machine only like mute, the talk control it waits on is bound per machine
+    // put on the mute once a launch like a press of its key, so a reload for the account after reads the same
+    private static Audio.MicStart _micStart = Audio.MicStart.Remember;
+    private static bool _micStartDone;
+    public static Audio.MicStart MicStart
+    {
+        get => _micStart;
+        set => SetEnum(ref _micStart, value);
+    }
+
     private static Audio.MicMode _micMode = Audio.MicMode.Open;
     public static Audio.MicMode MicMode
     {
@@ -2082,6 +2184,20 @@ public static class EngineSettings
     private const string KeyTrackerSmoothingOther = "Engine.Tracking.SmoothingOther";
     private const string KeyHapticsStrength = "Engine.Input.HapticsStrength";
     private const string KeyGripPressure = "Engine.Input.GripPressure";
+    private const string KeyHandOffsetOn = "Engine.Input.HandOffsetOn";
+    private const string KeyHandOffsetPosX = "Engine.Input.HandOffsetPosX";
+    private const string KeyHandOffsetPosY = "Engine.Input.HandOffsetPosY";
+    private const string KeyHandOffsetPosZ = "Engine.Input.HandOffsetPosZ";
+    private const string KeyHandOffsetPitch = "Engine.Input.HandOffsetPitch";
+    private const string KeyHandOffsetYaw = "Engine.Input.HandOffsetYaw";
+    private const string KeyHandOffsetRoll = "Engine.Input.HandOffsetRoll";
+    private const string KeyLaserOffsetOn = "Engine.Input.LaserOffsetOn";
+    private const string KeyLaserOffsetPosX = "Engine.Input.LaserOffsetPosX";
+    private const string KeyLaserOffsetPosY = "Engine.Input.LaserOffsetPosY";
+    private const string KeyLaserOffsetPosZ = "Engine.Input.LaserOffsetPosZ";
+    private const string KeyLaserOffsetPitch = "Engine.Input.LaserOffsetPitch";
+    private const string KeyLaserOffsetYaw = "Engine.Input.LaserOffsetYaw";
+    private const string KeyLaserOffsetRoll = "Engine.Input.LaserOffsetRoll";
     private const string KeyNoclipSpeed = "Engine.Input.NoclipSpeed";
     private const string KeyPreferredLocomotion = "Engine.Input.PreferredLocomotion";
     private const string KeyPrimaryHand = "Engine.Input.PrimaryHand";
@@ -2160,6 +2276,7 @@ public static class EngineSettings
     private const string KeyDesktopPortalToken = "Engine.Desktop.PortalToken";
     private const string KeyMicrophoneMuted = "Engine.Audio.MicrophoneMuted";
     private const string KeyMicMode = "Engine.Audio.MicMode";
+    private const string KeyMicStart = "Engine.Audio.MicStart";
     private const string KeyVoiceNormalization = "Engine.Audio.VoiceNormalization";
     private const string KeyNoiseSuppression = "Engine.Audio.NoiseSuppression";
     private const string KeyNoiseGateThreshold = "Engine.Audio.NoiseGateThreshold";
@@ -2394,7 +2511,7 @@ public static class EngineSettings
         KeyBabbleTracking, KeySteamLinkFace, KeyVrcFaceTracking, KeyPimaxEyes, KeySRanipalTracking, KeyHeadsetEyeTracking, KeyVirtualDesktopFace, KeyEyeSpeed, KeyBlinkSpeed,
         KeySlimeVrTrackingEnabled, KeyPicoMotionTrackingEnabled,
         KeySoundEffectVolume, KeyMultimediaVolume, KeyVoiceVolume, KeyVoiceDirectionality, KeyVoiceFalloff, KeyVoiceHearingRange, KeyUIVolume, KeyWhisperAttenuationVolume,
-        KeySoundEffectMuted, KeyMultimediaMuted, KeyVoiceMuted, KeyUIMuted,
+        KeySoundEffectMuted, KeyMultimediaMuted, KeyVoiceMuted, KeyUIMuted, KeyMicStart,
         KeyDefaultStreamBitrateKbps,
         KeyVideoMaxHeight, KeyCreateCloudVariablesOnImport,
         KeyDesktopFollowCursor, KeyDesktopBrightness, KeyScreenShareQuality,
@@ -2514,6 +2631,20 @@ public static class EngineSettings
             _trackerSmoothingOther = SettingsCatalog.TrackerSmoothing.Clamp(Settings.ReadValue(KeyTrackerSmoothingOther, _trackerSmoothingOther));
             _hapticsStrength = SettingsCatalog.HapticsStrength.Clamp(Settings.ReadValue(KeyHapticsStrength, _hapticsStrength));
             _gripPressure = SettingsCatalog.GripPressure.Clamp(Settings.ReadValue(KeyGripPressure, _gripPressure));
+            _handOffsetOn = Settings.ReadValue(KeyHandOffsetOn, _handOffsetOn);
+            _handOffsetPosX = SettingsCatalog.HandOffsetPosition.Clamp(Settings.ReadValue(KeyHandOffsetPosX, _handOffsetPosX));
+            _handOffsetPosY = SettingsCatalog.HandOffsetPosition.Clamp(Settings.ReadValue(KeyHandOffsetPosY, _handOffsetPosY));
+            _handOffsetPosZ = SettingsCatalog.HandOffsetPosition.Clamp(Settings.ReadValue(KeyHandOffsetPosZ, _handOffsetPosZ));
+            _handOffsetPitch = SettingsCatalog.HandOffsetRotation.Clamp(Settings.ReadValue(KeyHandOffsetPitch, _handOffsetPitch));
+            _handOffsetYaw = SettingsCatalog.HandOffsetRotation.Clamp(Settings.ReadValue(KeyHandOffsetYaw, _handOffsetYaw));
+            _handOffsetRoll = SettingsCatalog.HandOffsetRotation.Clamp(Settings.ReadValue(KeyHandOffsetRoll, _handOffsetRoll));
+            _laserOffsetOn = Settings.ReadValue(KeyLaserOffsetOn, _laserOffsetOn);
+            _laserOffsetPosX = SettingsCatalog.LaserOffsetPosition.Clamp(Settings.ReadValue(KeyLaserOffsetPosX, _laserOffsetPosX));
+            _laserOffsetPosY = SettingsCatalog.LaserOffsetPosition.Clamp(Settings.ReadValue(KeyLaserOffsetPosY, _laserOffsetPosY));
+            _laserOffsetPosZ = SettingsCatalog.LaserOffsetPosition.Clamp(Settings.ReadValue(KeyLaserOffsetPosZ, _laserOffsetPosZ));
+            _laserOffsetPitch = SettingsCatalog.LaserOffsetRotation.Clamp(Settings.ReadValue(KeyLaserOffsetPitch, _laserOffsetPitch));
+            _laserOffsetYaw = SettingsCatalog.LaserOffsetRotation.Clamp(Settings.ReadValue(KeyLaserOffsetYaw, _laserOffsetYaw));
+            _laserOffsetRoll = SettingsCatalog.LaserOffsetRotation.Clamp(Settings.ReadValue(KeyLaserOffsetRoll, _laserOffsetRoll));
             _noclipSpeed = SettingsCatalog.NoclipSpeed.Clamp(Settings.ReadValue(KeyNoclipSpeed, _noclipSpeed));
             _preferredLocomotion = Settings.ReadValue(KeyPreferredLocomotion, _preferredLocomotion) ?? string.Empty;
             _primaryHand = ReadEnum(KeyPrimaryHand, _primaryHand) == Input.Chirality.Left ? Input.Chirality.Left : Input.Chirality.Right;
@@ -2603,6 +2734,8 @@ public static class EngineSettings
             _microphoneMuted = Settings.ReadValue(KeyMicrophoneMuted, _microphoneMuted);
             _micMode = ReadEnum(KeyMicMode, _micMode);
             if (!Enum.IsDefined(_micMode)) _micMode = Audio.MicMode.Open;
+            _micStart = ReadEnum(KeyMicStart, _micStart);
+            if (!Enum.IsDefined(_micStart)) _micStart = Audio.MicStart.Remember;
             _voiceNormalization = Settings.ReadValue(KeyVoiceNormalization, _voiceNormalization);
             _noiseSuppression = Settings.ReadValue(KeyNoiseSuppression, _noiseSuppression);
             _noiseGateThreshold = SettingsCatalog.NoiseGateThreshold.Clamp(Settings.ReadValue(KeyNoiseGateThreshold, _noiseGateThreshold));
@@ -2789,6 +2922,12 @@ public static class EngineSettings
 
         RememberStored();
         _dirty = false;
+        if (!_micStartDone)
+        {
+            _micStartDone = true;
+            if (_micStart != Audio.MicStart.Remember)
+                MicrophoneMuted = _micStart == Audio.MicStart.Muted;
+        }
     }
 
     // only diffs from the store are written, an unchanged key stays absent so its default can still move
@@ -2859,6 +2998,20 @@ public static class EngineSettings
         yield return (KeyTrackerSmoothingOther, Text(_trackerSmoothingOther));
         yield return (KeyHapticsStrength, Text(_hapticsStrength));
         yield return (KeyGripPressure, Text(_gripPressure));
+        yield return (KeyHandOffsetOn, Text(_handOffsetOn));
+        yield return (KeyHandOffsetPosX, Text(_handOffsetPosX));
+        yield return (KeyHandOffsetPosY, Text(_handOffsetPosY));
+        yield return (KeyHandOffsetPosZ, Text(_handOffsetPosZ));
+        yield return (KeyHandOffsetPitch, Text(_handOffsetPitch));
+        yield return (KeyHandOffsetYaw, Text(_handOffsetYaw));
+        yield return (KeyHandOffsetRoll, Text(_handOffsetRoll));
+        yield return (KeyLaserOffsetOn, Text(_laserOffsetOn));
+        yield return (KeyLaserOffsetPosX, Text(_laserOffsetPosX));
+        yield return (KeyLaserOffsetPosY, Text(_laserOffsetPosY));
+        yield return (KeyLaserOffsetPosZ, Text(_laserOffsetPosZ));
+        yield return (KeyLaserOffsetPitch, Text(_laserOffsetPitch));
+        yield return (KeyLaserOffsetYaw, Text(_laserOffsetYaw));
+        yield return (KeyLaserOffsetRoll, Text(_laserOffsetRoll));
         yield return (KeyNoclipSpeed, Text(_noclipSpeed));
         yield return (KeyPreferredLocomotion, Text(_preferredLocomotion));
         yield return (KeyPrimaryHand, _primaryHand.ToString());
@@ -2939,6 +3092,7 @@ public static class EngineSettings
         yield return (KeyScreenShareQuality, _screenShareQuality.ToString());
         yield return (KeyMicrophoneMuted, Text(_microphoneMuted));
         yield return (KeyMicMode, _micMode.ToString());
+        yield return (KeyMicStart, _micStart.ToString());
         yield return (KeyVoiceNormalization, Text(_voiceNormalization));
         yield return (KeyNoiseSuppression, Text(_noiseSuppression));
         yield return (KeyNoiseGateThreshold, Text(_noiseGateThreshold));

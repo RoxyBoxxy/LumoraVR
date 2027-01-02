@@ -238,16 +238,17 @@ public sealed class InteractionBeam : Component
         _contextMenuOpen = contextMenuOpen;
     }
 
-    // carry distance in HoldSpace, null when nothing is held. beam, cursor and holder share the point
+    // carry distance in HoldSpace, null when nothing is held. beam, cursor and holder share the point unless EndsPastLoad
     // reachPast lets a carried card still hit a panel just past it
-    // seesPanels casts on to panels behind the load with the beam still ending on the load, the field a card goes on
-    // usually sits behind it -xlinka
+    // seesPanels casts on to panels behind the load, the field a card goes on usually sits behind it -xlinka, IShamelesSI
     public void SetHoldDistance(float? distance, float reachPast = 0f, bool seesPanels = false)
     {
         _holdDistance = distance.HasValue && distance.Value > 0f && !float.IsNaN(distance.Value) ? distance : null;
         _holdReachPast = _holdDistance.HasValue && reachPast > 0f && !float.IsNaN(reachPast) ? reachPast : 0f;
         _holdSeesPanels = _holdDistance.HasValue && seesPanels;
     }
+
+    private bool EndsPastLoad => _holdSeesPanels && !_externalAim && _currentTarget != null;
 
     // a beam stretching the other hands load bends onto the spot it took, the load turns and resizes about the other
     // hand so that spot wanders off the straight beam. local to the slot it hit, only drawn while holding -xlinka
@@ -563,7 +564,7 @@ public sealed class InteractionBeam : Component
             _rayOrigin = origin;
             _rayDirection = direction;
 
-            if (_holdDistance is float hold)
+            if (_holdDistance is float hold && !EndsPastLoad)
             {
                 endPoint = origin + direction * hold;
                 cursorDistance = hold;
@@ -1307,12 +1308,13 @@ public sealed class InteractionBeam : Component
         ProcessPointerActions(delta);
 
         bool clampedAtUserspace = yieldClamp >= 0f;
-        float beamLength = holdingOnBeam
+        bool endsOnLoad = holdingOnBeam && !EndsPastLoad;
+        float beamLength = endsOnLoad
             ? (_externalAim && Slot != null ? heldAlong : carryEnd)
             : hoveredTarget != null
                 ? hoveredDistance
                 : (clampedAtUserspace ? yieldClamp : blockingDistance);
-        float3 beamEndPoint = !holdingOnBeam && hoveredTarget != null
+        float3 beamEndPoint = !endsOnLoad && hoveredTarget != null
             ? _currentHitPoint
             : new float3(
                 origin.x + direction.x * beamLength,
@@ -1395,7 +1397,7 @@ public sealed class InteractionBeam : Component
         }
     }
 
-    // placed after the cursor, at its scale, square to the view, lifted over the dash with it while the dash is up
+    // placed after the cursor, at its scale, square to the view, lifted with it over the dash and overlay ui
     private void UpdateTooltip(IInteractionTarget? target, string? text, object? about, bool holdingOnBeam, float delta)
     {
         var input = Engine.Current?.InputInterface;
@@ -1411,8 +1413,7 @@ public sealed class InteractionBeam : Component
         floatQ view = input != null && !isVr && input.DesktopCameraPoseValid
             ? input.DesktopCameraRotation
             : FindHeadSlot()?.GlobalRotation ?? floatQ.Identity;
-        bool lift = isVr && input != null && (input.IsDashboardOpen || VrKeyboard.LocalShown);
-        _tooltip.Place(_pointSlot.GlobalPosition, view, _cursorSlot.LocalScale.Value.x, lift);
+        _tooltip.Place(_pointSlot.GlobalPosition, view, _cursorSlot.LocalScale.Value.x, LiftsOverUi(input, isVr));
     }
 
     // world targets only, panels tick per control and touch controls pulse on hover
@@ -1726,9 +1727,15 @@ public sealed class InteractionBeam : Component
         }
     }
 
+    // ui drawn past the depth buffer (radial menu, popped out panels) sorts over the plain beam band and covers the very
+    // beam pointing at it, so a beam resting on one goes up over it like over the dash -xlinka
+    private bool LiftsOverUi(InputInterface? input, bool isVr)
+        => isVr && input != null && (input.IsDashboardOpen || VrKeyboard.LocalShown
+            || _currentTarget is Helio.UI.Canvas { IsDestroyed: false, DrawsOverlay: true } or DashSurfacePortal or PanelSurfacePortal);
+
     private void ApplyRenderBand(InputInterface? input, bool isVr)
     {
-        bool lift = isVr && input != null && (input.IsDashboardOpen || VrKeyboard.LocalShown);
+        bool lift = LiftsOverUi(input, isVr);
         if (lift)
         {
             _beamRenderer?.SetOverlayOrder(UserspaceRenderBands.Beam, depthTest: false);
@@ -1918,7 +1925,7 @@ public sealed class InteractionBeam : Component
             if (input?.IsVRActive == true)
             {
                 axis = new float2(StickNotches(axis.x, delta), StickNotches(axis.y, delta));
-                axis += ReadTouchpadAxis(input, axisTarget, pointerId);
+                axis += ReadTouchpadAxis(input, axisTarget, pointerId, delta);
             }
             else
                 _touchpadScroll.Reset();
@@ -2340,6 +2347,7 @@ public sealed class InteractionBeam : Component
     // the dash drawn flat over the window covers every panel, otherwise a camera panel nearer than its pointer plane
     // takes the clicks through it
     // drawn in the view the dash sorts under the panels, so a panel there takes the beam even from behind it - xlinka
+    // the desktop notices draw over even the flat dash, so a notice keeps its hit
     private void KeepDrawnOnTop()
     {
         int dash = -1;
@@ -2357,8 +2365,11 @@ public sealed class InteractionBeam : Component
         var top = _hitBuffer[dash];
         if (top.Target is DashSurfacePortal { DrawnOverView: true })
         {
-            _hitBuffer.Clear();
-            _hitBuffer.Add(top);
+            for (int i = _hitBuffer.Count - 1; i >= 0; i--)
+            {
+                if (i != dash && _hitBuffer[i].Target is not DesktopNoticePortal)
+                    _hitBuffer.RemoveAt(i);
+            }
         }
         else if (panel)
         {
@@ -2992,7 +3003,7 @@ public sealed class InteractionBeam : Component
             ?? float2.Zero;
     }
 
-    private float2 ReadTouchpadAxis(InputInterface input, ILaserAxisTarget target, int pointerId)
+    private float2 ReadTouchpadAxis(InputInterface input, ILaserAxisTarget target, int pointerId, float delta)
     {
         var side = ControllerSide.Value;
         var hand = input.Actions?.Interaction(side);
@@ -3019,7 +3030,7 @@ public sealed class InteractionBeam : Component
         var profile = side == Chirality.Left ? driver?.LeftInteractionProfile : driver?.RightInteractionProfile;
         var position = controller.TouchpadPosition;
         return _touchpadScroll.Read(controller, scroll is { IsDestroyed: false, CanInteract: true } ? scroll : null,
-            profile, controller.TouchpadTouched, new float2(position.X, position.Y));
+            profile, controller.TouchpadTouched, new float2(position.X, position.Y), delta);
     }
 
     internal static float StickNotches(float value, float delta)

@@ -31,13 +31,15 @@ public static class AvatarWear
     }
 
     // Fraction = share downloaded 0 to 1, below 0 = no progress to show
-    public readonly record struct Report(Step Step, LocaleText Words, float Fraction = -1f)
+    // Avatar = the one left standing, for a fetch that only stands it in the world
+    public readonly record struct Report(Step Step, LocaleText Words, float Fraction = -1f, Slot? Avatar = null)
     {
         public bool Ended => Step is Step.Worn or Step.Standing or Step.Refused;
     }
 
-    // Folder = where the item sits. Own = this account's item itself, not a link to one
-    private sealed record Saved(string EntryId, string? OwnerId, string TargetId, string Name, string Folder, bool Own);
+    // Folder = where the item sits. Own = this account's item itself, not a link to one. Market = a Market-folder copy,
+    // which stays as it came
+    private sealed record Saved(string EntryId, string? OwnerId, string TargetId, string Name, string Folder, bool Own, bool Market = false);
 
     // keyed weakly by the worn slot, so an entry goes with the avatar and nothing leaks between worlds
     private static readonly ConditionalWeakTable<Slot, Saved> From = new();
@@ -93,7 +95,8 @@ public static class AvatarWear
     {
         if (worn != null && !worn.IsDestroyed)
             From.AddOrUpdate(worn, new Saved(entry.Id, entry.TargetOwnerId, entry.TargetId, entry.Name, entry.FolderId,
-                entry.Link == null && (string.IsNullOrEmpty(entry.OwnerId) || entry.OwnerId == InventorySync.Account)));
+                entry.Link == null && (string.IsNullOrEmpty(entry.OwnerId) || entry.OwnerId == InventorySync.Account),
+                !string.IsNullOrEmpty(entry.MarketListing)));
     }
 
     // a save made from the worn avatar, the next one can go over it
@@ -103,15 +106,20 @@ public static class AvatarWear
             From.AddOrUpdate(worn, new Saved(itemId, null, itemId, name, folder, true));
     }
 
-    // the item of this account the worn avatar came from, null when there is none to save over
-    public static (string Id, string Name, InventoryPlace Place)? OwnItem(World? world)
+    // the item of this account the worn avatar came from, null when there is none. Market = a Market-folder copy, never
+    // saved over, a save of it goes in beside it as a new item
+    public static (string Id, string Name, InventoryPlace Place, bool Market)? OwnItem(World? world) => OwnItemOf(WornIn(world));
+
+    // the same for any avatar that came out of the inventory, standing or worn
+    public static (string Id, string Name, InventoryPlace Place, bool Market)? OwnItemOf(Slot? avatar)
     {
-        if (SavedOf(WornIn(world)) is not { Own: true } saved)
+        if (SavedOf(avatar) is not { Own: true } saved)
             return null;
         // the shelf knows when it was renamed or moved since
         if (AvatarShelf.Current.Find(saved.EntryId) is { } now)
-            return (saved.EntryId, now.Name, new InventoryPlace(null, now.Entry.FolderId, string.Empty));
-        return (saved.EntryId, saved.Name, new InventoryPlace(null, saved.Folder, string.Empty));
+            return (saved.EntryId, now.Name, new InventoryPlace(null, now.Entry.FolderId, string.Empty),
+                saved.Market || !string.IsNullOrEmpty(now.Entry.MarketListing));
+        return (saved.EntryId, saved.Name, new InventoryPlace(null, saved.Folder, string.Empty), saved.Market);
     }
 
     private static bool SameOwner(string? a, string? b)
@@ -148,8 +156,12 @@ public static class AvatarWear
 
     // ui = the world of the screen asking, every report comes on its update
     // the readout only covers the fetch, once equipped the avatar's own arrival shows
+    // fetched and put down in front of the person instead of worn, the report that ends it carries the avatar
+    public static void Stand(World ui, InventoryEntry entry, Action<Report> tell)
+        => Start(ui, entry, tell, stand: true);
+
     public static void Start(World ui, InventoryEntry entry, Action<Report> tell,
-        Func<InventoryEntry, IProgress<float>?, Task<(string? path, string? problem)>>? fetch = null)
+        Func<InventoryEntry, IProgress<float>?, Task<(string? path, string? problem)>>? fetch = null, bool stand = false)
     {
         var world = Engine.Current?.WorldManager?.FocusedWorld;
         if (world == null)
@@ -157,7 +169,12 @@ public static class AvatarWear
             tell(new Report(Step.Refused, InventoryScreenLocale.NoWorldManager));
             return;
         }
-        var run = new Run(ui, world, entry, tell);
+        if (entry.Mature && !MatureContent.Allows(world))
+        {
+            tell(new Report(Step.Refused, ItemInfoLocale.MatureRefused));
+            return;
+        }
+        var run = new Run(ui, world, entry, tell) { Stand = stand };
         run.Tell(Step.Fetching, InventoryScreenLocale.Fetching(entry.Name));
         run.Readout = ModelImportIndicator.Show(world, null, SpawnLocale.PuttingOn, entry.Name);
         ModelImportIndicator.Report(new ImportProgress(ImportStage.Fetching, 0.1f), run.Readout);
@@ -173,6 +190,7 @@ public static class AvatarWear
         private int _told = -1;
         public World World;
         public object? Readout;
+        public bool Stand;
 
         public Run(World ui, World world, InventoryEntry entry, Action<Report> tell)
         {
@@ -195,15 +213,16 @@ public static class AvatarWear
 
         public void Tell(Step step, in LocaleText words) => _tell(new Report(step, words));
 
-        public void TellLater(Step step, LocaleText words) => Ui.RunSynchronously(() => _tell(new Report(step, words)));
+        public void TellLater(Step step, LocaleText words, Slot? avatar = null) => Ui.RunSynchronously(() => _tell(new Report(step, words, -1f, avatar)));
 
-        public void Refuse(in LocaleText why)
+        // card = a shorter line for the spawn card, empty = the same words
+        public void Refuse(in LocaleText why, in LocaleText card = default)
         {
             Tell(Step.Refused, why);
-            ModelImportIndicator.Fail(why, Readout);
+            ModelImportIndicator.Fail(card.IsEmpty ? why : card, Readout);
         }
 
-        public void RefuseLater(LocaleText why) => Ui.RunSynchronously(() => Refuse(why));
+        public void RefuseLater(LocaleText why, LocaleText card = default) => Ui.RunSynchronously(() => Refuse(why, card));
 
         // the real error only goes to the log, the screen gets the plain sentence in failed
         public void Then<T>(Task<T> task, LocaleText failed, Action<T> then)
@@ -271,6 +290,17 @@ public static class AvatarWear
                 run.RefuseLater(InventoryScreenLocale.CouldNotLoad(entry.Name));
                 return;
             }
+            // older records don't carry the 18+ flag, so the fetched tree is checked too
+            if (MatureContent.RefusesWhole(world, tree, avatar: true))
+            {
+                run.RefuseLater(ItemInfoLocale.MatureRefused);
+                return;
+            }
+            if (run.Stand && !spawns)
+            {
+                run.RefuseLater(ImportLocale.NoSpawning);
+                return;
+            }
             // equip isnt spawn, where props are refused the avatar still loads straight onto the user
             var loading = spawns
                 ? Inventory.LoadItemStaged(world, tree, entry.Name, slot => slot.GlobalPosition = InFront(world), loaded =>
@@ -281,19 +311,38 @@ public static class AvatarWear
                         return;
                     }
                     loaded.GlobalPosition = InFront(world);
+                    if (run.Stand)
+                    {
+                        Note(loaded, entry);
+                        InspectorUndo.Record(world, SlotExistenceUndoBatch.Created(world, new[] { loaded }, UndoLocale.SpawnItem));
+                        ModelImportIndicator.Hide(run.Readout, SpawnLocale.Spawned, SpawnLocale.Spawned);
+                        run.TellLater(Step.Standing, SpawnLocale.Spawned, loaded);
+                        return;
+                    }
                     if (Equip(manager, loaded, run))
                         return;
                     InspectorUndo.Record(world, SlotExistenceUndoBatch.Created(world, new[] { loaded }, UndoLocale.SpawnItem));
-                    ModelImportIndicator.Follow(run.Readout, loaded, SpawnLocale.WouldNotEquip, SpawnLocale.Spawned);
-                    run.TellLater(Step.Standing, Why(InventoryScreenLocale.WouldNotEquip(entry.Name)));
+                    var why = manager.Refusal;
+                    if (why.IsEmpty)
+                    {
+                        ModelImportIndicator.Follow(run.Readout, loaded, SpawnLocale.WouldNotEquip, SpawnLocale.Spawned);
+                        run.TellLater(Step.Standing, Why(InventoryScreenLocale.WouldNotEquip(entry.Name)));
+                        return;
+                    }
+                    ModelImportIndicator.Follow(run.Readout, loaded, why, SpawnLocale.WouldNotEquip);
+                    run.TellLater(Step.Standing, AvatarWearLocale.StandingWhy(entry.Name, why));
                 })
                 : manager.LoadToWear(tree, entry.Name, loaded =>
                 {
                     if (loaded != null && Equip(manager, loaded, run))
                         return;
+                    var why = loaded != null ? manager.Refusal : default;
                     if (loaded != null && !loaded.IsDestroyed)
                         loaded.Destroy();
-                    run.RefuseLater(Why(InventoryScreenLocale.WouldNotGoOn(entry.Name)));
+                    if (why.IsEmpty)
+                        run.RefuseLater(Why(InventoryScreenLocale.WouldNotGoOn(entry.Name)));
+                    else
+                        run.RefuseLater(AvatarWearLocale.RefusedWhy(entry.Name, why), why);
                 });
             if (loading == null)
                 run.RefuseLater(InventoryScreenLocale.CouldNotLoad(entry.Name));
@@ -354,12 +403,15 @@ public static class AvatarWear
         });
     }
 
-    // an avatar that never came out of the inventory goes in the top folder, one of your own is saved over
-    public static void KeepWorn(World ui, Action<InventoryResult> done)
+    // an avatar that never came out of the inventory goes in the top folder, one of your own is saved over. a Market
+    // copy stays as it came, the save goes beside it and the worn avatar follows the new item from then on
+    public static void KeepWorn(World ui, Action<InventoryResult> done) => Keep(ui, WornIn(FocusedWorld), done);
+
+    // the same for a standing avatar that came out of the inventory
+    public static void Keep(World ui, Slot? avatar, Action<InventoryResult> done)
     {
-        var world = FocusedWorld;
-        var avatar = WornIn(world);
-        if (world == null || avatar == null)
+        var world = avatar?.World;
+        if (world == null || avatar == null || avatar.IsDestroyed)
         {
             done(InventoryResult.Failure(InventoryScreenLocale.NoAvatar.Resolve()));
             return;
@@ -368,11 +420,14 @@ public static class AvatarWear
         {
             if (avatar.IsDestroyed)
                 return;
+            var own = OwnItemOf(avatar);
+            string name = own?.Name ?? avatar.Name;
+            string folder = own?.Place.FolderId ?? Inventory.Root;
             Task<InventoryResult> saving;
             try
             {
-                saving = OwnItem(world) is { } own
-                    ? Inventory.SaveItemAsync(avatar, own.Name, own.Place, null, own.Id)
+                saving = own is { Market: false } mine ? Inventory.SaveItemAsync(avatar, mine.Name, mine.Place, null, mine.Id)
+                    : own is { } copy ? Inventory.SaveItemAsync(avatar, copy.Name, copy.Place)
                     : Inventory.SaveItemAsync(avatar, avatar.Name, (string?)null);
             }
             catch (Exception)
@@ -383,8 +438,8 @@ public static class AvatarWear
             {
                 var result = t.Status == TaskStatus.RanToCompletion ? t.Result
                     : InventoryResult.Failure(InventoryScreenLocale.Failed.Resolve());
-                if (result.Ok && OwnItem(world) == null)
-                    NoteSaved(avatar, result.ItemId, avatar.Name, Inventory.Root);
+                if (result.Ok && own is not { Market: false })
+                    NoteSaved(avatar, result.ItemId, name, folder);
                 ui.RunSynchronously(() => done(result));
             });
         });

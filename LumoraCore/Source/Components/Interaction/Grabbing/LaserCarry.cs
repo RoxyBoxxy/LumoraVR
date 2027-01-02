@@ -14,8 +14,11 @@ public static class LaserCarry
     // full stick = one turn a second
     public const float TwistRate = MathF.PI * 2f;
 
-    // a second trigger press inside this toggles upright/free
+    // a second trigger press inside this toggles upright/free, a load with its own press gets used instead
     public const double DoublePressWindow = 0.5;
+
+    // radians. a straighten lands within float noise of zero, a degree clears that and still looks level
+    public const float StraightTolerance = MathF.PI / 180f;
 
     private const float StraightenSeconds = 0.25f;
 
@@ -129,6 +132,16 @@ public static class LaserCarry
         return true;
     }
 
+    // manipulate held on a screen, the scale modifier (stick click) in a headset. the press is about how the load sits
+    // then, it straightens and never fires what the load is, or a camera snaps and a card spawns instead of coming
+    // upright -xlinka
+    public static bool TurnsHeld(InputInterface? input, Chirality side)
+    {
+        if (input == null || side == Chirality.None || input.Actions?.Interaction(side) is not { } hand)
+            return false;
+        return input.IsVRActive ? hand.HoldModifier.Held : hand.HoldFreeze.Held;
+    }
+
     // a closing hand runs the index past half on every grab so a headset aligns on the pulls click, a pinch has no click -xlinka
     public static bool AlignWaitsForClick(InputInterface? input, Chirality side)
     {
@@ -141,12 +154,39 @@ public static class LaserCarry
     public sealed class Straightener
     {
         private readonly List<(Slot Slot, floatQ From, floatQ To, float Time)> _items = new();
+        // where the last straighten left each load on its holder. in free the load tips with the wrist and would
+        // never read straight again by its tilt alone -xlinka
+        private readonly List<(Slot Slot, Slot? Holder, floatQ Straight)> _settled = new();
 
         public void Begin(Slot slot, float3 referenceGlobal)
         {
             _items.RemoveAll(item => ReferenceEquals(item.Slot, slot));
             if (TryStraightened(slot, referenceGlobal, out var straight))
+            {
                 _items.Add((slot, slot.LocalRotation.Value, straight, 0f));
+                Remember(slot, straight);
+            }
+        }
+
+        // remembers a load straightened in one step, like a panel faced on a screen
+        public void Settled(Slot slot) => Remember(slot, slot.LocalRotation.Value);
+
+        // true while a straighten is still easing it up, or when it hasn't been turned on its holder since
+        public bool Keeps(Slot slot)
+        {
+            foreach (var item in _items)
+                if (ReferenceEquals(item.Slot, slot))
+                    return true;
+            foreach (var item in _settled)
+                if (ReferenceEquals(item.Slot, slot))
+                    return ReferenceEquals(slot.Parent, item.Holder) && AngleBetween(slot.LocalRotation.Value, item.Straight) <= StraightTolerance;
+            return false;
+        }
+
+        private void Remember(Slot slot, floatQ straight)
+        {
+            _settled.RemoveAll(item => ReferenceEquals(item.Slot, slot));
+            _settled.Add((slot, slot.Parent, straight));
         }
 
         public void Step(Slot? holder, float delta)
@@ -168,7 +208,33 @@ public static class LaserCarry
             }
         }
 
-        public void Clear() => _items.Clear();
+        public void Clear()
+        {
+            _items.Clear();
+            _settled.Clear();
+        }
+    }
+
+    // radians a straighten would take out, the angle from up to the load's nearest axis. ownUp measures a screen panel
+    // on its own up since that align stands it upright, so one lying flat counts as crooked
+    public static float Tilt(Slot slot, float3 rootUp, bool ownUp = false)
+    {
+        if (rootUp.Length <= 0.0001f)
+            return 0f;
+        float3 up = slot.GlobalRotation.Inverse * rootUp.Normalized;
+        if (up.Length <= 0.0001f)
+            return 0f;
+        up = up.Normalized;
+        float3 axis = ownUp ? float3.Up : ClosestLocalAxis(up);
+        return MathF.Atan2(float3.Cross(axis, up).Length, float3.Dot(axis, up));
+    }
+
+    // radians
+    public static float AngleBetween(floatQ a, floatQ b)
+    {
+        floatQ delta = (a.Inverse * b).Normalized;
+        float sine = MathF.Sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
+        return 2f * MathF.Atan2(sine, MathF.Abs(delta.w));
     }
 
     // snaps the local axis nearest the direction onto it. done in the parent's frame (the holder when in a hand) so
@@ -263,21 +329,21 @@ public static class LaserCarry
 
         from = from.Normalized;
         to = to.Normalized;
-        float dot = System.Math.Clamp(float3.Dot(from, to), -1f, 1f);
-        if (dot > 0.9999f)
+        float dot = float3.Dot(from, to);
+        float3 rotationAxis = float3.Cross(from, to);
+        float sine = rotationAxis.Length;
+        // atan2 and a tiny cutoff, acos near 1 loses the last fraction of a degree and a straightened load stays that crooked
+        if (sine <= 1e-6f && dot > 0f)
             return floatQ.Identity;
 
-        if (dot < -0.9999f)
+        if (sine <= 1e-6f)
         {
             float3 fallback = MathF.Abs(float3.Dot(from, float3.Up)) > 0.9f ? float3.Right : float3.Up;
             float3 axis = float3.Cross(from, fallback);
             return axis.Length <= 0.0001f ? floatQ.Identity : floatQ.AxisAngle(axis.Normalized, MathF.PI);
         }
 
-        float3 rotationAxis = float3.Cross(from, to);
-        return rotationAxis.Length <= 0.0001f
-            ? floatQ.Identity
-            : floatQ.AxisAngle(rotationAxis.Normalized, MathF.Acos(dot));
+        return floatQ.AxisAngle(rotationAxis / sine, MathF.Atan2(sine, dot));
     }
 
     private static float3 Unit(float3 vector, float3 fallback)

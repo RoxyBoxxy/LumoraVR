@@ -39,6 +39,7 @@ public static class ActionColour
     public const int Groups = 11;
     public const int Friends = 4;
     public const int Inventory = 0;
+    public const int Market = 3;
     public const int Session = 9;
     public const int Desktop = 5;
     public const int Files = 1;
@@ -81,6 +82,12 @@ public static class ActionColour
 
     // inventory, shares waiting on a yes and the shared with me folder they land in
     public const int Incoming = 10;
+
+    // send to the team, one tile per kind of ticket, never side by side. a bug is a report
+    public const int Bug = 11;
+    public const int Feature = 1;
+    public const int Proposal = 8;
+    public const int SecurityProblem = 4;
 
     // window controls, pale so the app's own tile stays the loudest thing in its title bar
     public const int PopOut = 6;

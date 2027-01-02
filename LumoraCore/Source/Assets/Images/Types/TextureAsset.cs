@@ -269,8 +269,9 @@ public class TextureAsset : ImplementableAsset<ITextureAssetHook>
 
             // exact rung already compressed on this machine goes straight from that copy to the GPU, decoding first
             // is wasted work
-            // a rung needs its own file here so its pixels can be read later
-            if (cached && (target.IsOriginal || (targetUri != null && db.Exists(targetUri)))
+            // a rung needs its own file here so its pixels can be read later. with ready copies on, a registered cloud
+            // rung does too, a readback fetches it, and a rung target's copy only ever lands where its rung is registered
+            if (cached && (target.IsOriginal || (targetUri != null && (db.Exists(targetUri) || (_cloudHash != null && GpuRungs.Reading))))
                 && await InTurn(release => TryDeliverCachedAsync(db, baseUri, target, targetUri, sourceMeta, descriptor, release)).ConfigureAwait(false))
             {
                 TraceLoad("exit: delivered from the GPU cache");
@@ -304,6 +305,14 @@ public class TextureAsset : ImplementableAsset<ITextureAssetHook>
                     TextureVariantStore.EnsureGeneratedInBackground(db, baseUri, descriptor.IsNormalMap, descriptor.GenerateMipmaps, LadderToken);
             }
 
+            // an original already on this machine is a disk read, never worth a download, and it may be prefetching
+            if (!cached && cloudOnly && prefetch == null
+                && await TryDeliverReadyCopyAsync(db, baseUri, target, targetUri, sourceMeta, descriptor).ConfigureAwait(false))
+            {
+                TraceLoad("exit: delivered the ready GPU copy");
+                return;
+            }
+
             if (Logger.EnableDebug)
                 TraceLoad($"variant path previews={previews} targetUri={targetUri != null}");
             if (targetUri != null)
@@ -320,32 +329,83 @@ public class TextureAsset : ImplementableAsset<ITextureAssetHook>
         }
 
         TraceLoad("gathering source");
-        byte[] bytes;
-        using (AskFor(sourceMeta, final: true))
-            bytes = await (prefetch ?? GatherSource(db, baseUri)).ConfigureAwait(false);
-        prefetch = null;
-        if (Logger.EnableDebug)
-            TraceLoad($"gathered {(bytes?.Length ?? -1)} bytes");
-        if (bytes == null || bytes.Length == 0)
+        // a file already on this machine is read once a turn is free. read up front, every picture waiting for a turn
+        // held its whole file, half a gigabyte of them at a big world's load peak. a transfer still starts at once -xlinka
+        byte[]? bytes = null;
+        bool downloaded = prefetch == null && db != null && baseUri != null && !db.Exists(baseUri);
+        if (prefetch != null || db == null || baseUri == null || !db.Exists(baseUri))
         {
-            // a delivered preview is usable. failing the asset would pull it off screen for nothing, so stay on that rung
-            if (_deliveredRank >= 0)
-            {
-                Logger.Warn($"TextureAsset: no source data for {AssetURL}; staying on the {_deliveredRank}px rung");
-                AskAgainAfterBlip();
+            using (AskFor(sourceMeta, final: true))
+                bytes = await (prefetch ?? GatherSource(db, baseUri)).ConfigureAwait(false);
+            prefetch = null;
+            if (!Gathered(bytes))
                 return;
-            }
-            FailLoad($"No image data gathered for {AssetURL}");
-            return;
+            bytes = await HoldOrLeaveOnDisk(bytes!, db, baseUri).ConfigureAwait(false);
         }
+        long held = bytes?.LongLength ?? 0;
 
         // the closure lives until upload, the decoder only needs the file till it's made the pixels
-        await InTurn(release =>
+        try
         {
-            var delivery = DeliverSourceAsync(bytes, descriptor, sourceMeta, baseUri, release);
-            bytes = Array.Empty<byte>();
-            return delivery;
-        }).ConfigureAwait(false);
+            await InTurn(async release =>
+            {
+                System.Threading.Interlocked.Add(ref _heldWaiting, -held);
+                held = 0;
+                if (bytes == null)
+                {
+                    using (AskFor(sourceMeta, final: true))
+                        bytes = await GatherSource(db, baseUri).ConfigureAwait(false);
+                    if (!Gathered(bytes))
+                        return;
+                }
+                var delivery = DeliverSourceAsync(bytes!, descriptor, sourceMeta, baseUri, release);
+                bytes = Array.Empty<byte>();
+                await delivery.ConfigureAwait(false);
+            }, downloaded ? this : null).ConfigureAwait(false);
+        }
+        finally
+        {
+            System.Threading.Interlocked.Add(ref _heldWaiting, -held);
+        }
+    }
+
+    // A DOWNLOADED ORIGINAL WAITS ON DISK
+    // a joiner's downloads land at once and every one held its whole file till a decode turn was free, the files of a
+    // big world piled up in memory behind the six turns. up to this many bytes wait in memory, past it a download whose
+    // copy is filed waits on disk and the turn reads it back like any picture already here -xlinka
+    private static long _heldWaiting;
+    private static long HeldWaitingCap => Lumora.Core.Engine.UseConstrainedResources ? 64L << 20 : 256L << 20;
+
+    private async Task<byte[]?> HoldOrLeaveOnDisk(byte[] bytes, LocalDB? db, string? baseUri)
+    {
+        long size = bytes.LongLength;
+        if (db != null && baseUri != null && DeliveryTurns.Free == 0
+            && System.Threading.Interlocked.Read(ref _heldWaiting) + size > HeldWaitingCap)
+        {
+            if (_cloudHash != null)
+                await CloudVariants.FiledAsync(_cloudHash).ConfigureAwait(false);
+            if (db.Exists(baseUri))
+                return null;
+        }
+        System.Threading.Interlocked.Add(ref _heldWaiting, size);
+        return bytes;
+    }
+
+    private bool Gathered(byte[]? bytes)
+    {
+        if (Logger.EnableDebug)
+            TraceLoad($"gathered {(bytes?.Length ?? -1)} bytes");
+        if (bytes != null && bytes.Length > 0)
+            return true;
+        // a delivered preview is usable. failing the asset would pull it off screen for nothing, so stay on that rung
+        if (_deliveredRank >= 0)
+        {
+            Logger.Warn($"TextureAsset: no source data for {AssetURL}; staying on the {_deliveredRank}px rung");
+            AskAgainAfterBlip();
+            return false;
+        }
+        FailLoad($"No image data gathered for {AssetURL}");
+        return false;
     }
 
     private async Task DeliverSourceAsync(byte[] bytes, TextureVariantDescriptor descriptor, TextureMetadata? sourceMeta, string? baseUri,
@@ -466,7 +526,7 @@ public class TextureAsset : ImplementableAsset<ITextureAssetHook>
 
     // no edge comes out above cap, see CappedImageDecoder. animated sources become a FrameSheet under the same cap
     // fewer pixels per frame never fewer frames. a single-frame file decodes as a still, Sheet null
-    private static (byte[]? Pixels, int Width, int Height, FrameSheet? Sheet, bool Reduced) DecodePicture(byte[] bytes, int cap, bool icon)
+    internal static (byte[]? Pixels, int Width, int Height, FrameSheet? Sheet, bool Reduced) DecodePicture(byte[] bytes, int cap, bool icon)
     {
         if (icon && (cap <= 0 || cap >= 128) && TextureVariantStore.IconDecoder is { } decodeIcon
             && decodeIcon(bytes, out int width, out int height) is { } rgba
@@ -667,9 +727,10 @@ public class TextureAsset : ImplementableAsset<ITextureAssetHook>
         return uri;
     }
 
+    // a picture kept uncompressed has its renderer copy cached too, past a megapixel
     private bool SkipPreviewRungs(LocalDB db, string baseUri, TextureVariantId target, TextureMetadata sourceMeta, TextureVariantDescriptor descriptor)
     {
-        if (descriptor.Compression != TextureCompressionKind.Block)
+        if (descriptor.Compression is not (TextureCompressionKind.Block or TextureCompressionKind.None))
             return false;
 
         var (width, height) = target.ResolveSize(sourceMeta.Width, sourceMeta.Height);
@@ -722,7 +783,7 @@ public class TextureAsset : ImplementableAsset<ITextureAssetHook>
             var delivery = DeliverVariantAsync(db, baseUri, id, sourceMeta, descriptor, blob, variantUri, local, rank, final, release);
             blob = null;
             return delivery;
-        }).ConfigureAwait(false);
+        }, local ? null : this).ConfigureAwait(false);
     }
 
     private async Task<bool> DeliverVariantAsync(LocalDB db, string baseUri, TextureVariantId id, TextureMetadata sourceMeta,
@@ -816,7 +877,7 @@ public class TextureAsset : ImplementableAsset<ITextureAssetHook>
         return hook.WaitForUploadAsync();
     }
 
-    // target rung from the renderer's compressed copy, no decode
+    // target rung from the renderer's cached copy, compressed or kept whole, no decode
     // false with nothing changed if that copy is missing or unreadable, the caller then delivers pixels as usual
     private async Task<bool> TryDeliverCachedAsync(LocalDB db, string baseUri, TextureVariantId target, string? targetUri,
         TextureMetadata sourceMeta, TextureVariantDescriptor descriptor, Action release)
@@ -847,7 +908,7 @@ public class TextureAsset : ImplementableAsset<ITextureAssetHook>
             Width = width,
             Height = height,
             GenerateMipmaps = descriptor.GenerateMipmaps,
-            AllowBlockCompression = true,
+            AllowBlockCompression = descriptor.Compression == TextureCompressionKind.Block,
             HasAlpha = metadata.HasAlpha,
             IsNormalMap = normalMap,
             SRgb = metadata.SRgb,
@@ -889,28 +950,97 @@ public class TextureAsset : ImplementableAsset<ITextureAssetHook>
         return true;
     }
 
+    // READY GPU COPY
+    // a saved picture can have its whole chain in blocks already for this machine's format family, made by the machine
+    // that saved it with the encoder and rule this upload uses. fetched, checked, filed in the gpu cache under this load's
+    // own key and delivered like any cache hit, so streaming and the rest never know. anything off and the load carries
+    // on as if there was none -xlinka
+    private async Task<bool> TryDeliverReadyCopyAsync(LocalDB db, string baseUri, TextureVariantId target, string? targetUri,
+        TextureMetadata sourceMeta, TextureVariantDescriptor descriptor)
+    {
+        try
+        {
+            return await DeliverReadyCopyAsync(db, baseUri, target, targetUri, sourceMeta, descriptor).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"TextureAsset: the ready GPU copy of {AssetURL} failed ({ex.Message}); loading it the usual way");
+            return false;
+        }
+    }
+
+    private async Task<bool> DeliverReadyCopyAsync(LocalDB db, string baseUri, TextureVariantId target, string? targetUri,
+        TextureMetadata sourceMeta, TextureVariantDescriptor descriptor)
+    {
+        var hash = _cloudHash;
+        var writer = TextureGpuCache.BlockWriter;
+        var family = TextureGpuCache.Family;
+        // a rung target's readback reads its registered rung, no rung address = no copy
+        if (hash == null || writer == null || family == BlockFamily.None || Hook == null || !GpuRungs.Reading
+            || Lumora.Core.Engine.IsDedicatedServer || descriptor.Compression != TextureCompressionKind.Block || !descriptor.GenerateMipmaps
+            || (!target.IsOriginal && targetUri == null))
+            return false;
+
+        bool normalMap = descriptor.IsNormalMap || sourceMeta.IsNormalMap;
+        var expect = GpuRungs.Expect(hash, family, target, sourceMeta.Width, sourceMeta.Height, sourceMeta.HasAlpha, normalMap);
+        if (expect == null || TextureLoadChain.Rank(target, System.Math.Max(sourceMeta.Width, sourceMeta.Height)) <= _deliveredRank)
+            return false;
+        var listed = await CloudVariants.ListAsync(hash).ConfigureAwait(false);
+        if (!listed.TryGetValue(expect.Id, out var info) || !GpuRungs.WorthFetching(family, info.Size, sourceMeta.SourceBytes))
+            return false;
+
+        byte[]? blob;
+        using (AskFor(sourceMeta, final: true))
+            blob = await CloudVariants.FetchPartAsync(hash, expect.Id, maxBytes: GpuRungFile.HeaderBytes + GpuRungFile.MaxPlainBytes).ConfigureAwait(false);
+        if (blob == null)
+            return false;
+
+        return await InTurn(async release =>
+        {
+            var blocks = await DecodeOffThread(() => GpuRungFile.Read(blob, expect)).ConfigureAwait(false);
+            blob = null;
+            if (blocks == null)
+                return false;
+            // the same key TryDeliverCachedAsync reads with
+            var key = TextureGpuCache.BuildKey(CacheIdentity(AssetURL?.OriginalString ?? baseUri), target, expect.Width, expect.Height,
+                expect.Levels, TextureGpuCache.Intent(expect.HasAlpha, normalMap, false));
+            var path = TextureGpuCache.GetPath(db, key);
+            bool filed;
+            try
+            {
+                filed = path != null && writer(path, expect.Width, expect.Height, expect.Format, true, blocks);
+            }
+            finally
+            {
+                PixelBuffers.Return(blocks);
+            }
+            return filed && await TryDeliverCachedAsync(db, baseUri, target, targetUri, sourceMeta, descriptor, release).ConfigureAwait(false);
+        }).ConfigureAwait(false);
+    }
+
     // DECODED PICTURES IN FLIGHT
     // turn held from decode till the renderer has its copy. gather takes none so a slow transfer never holds one
     // unbounded, decodes outrun uploads and a big world holds gigabytes decoded -xlinka
-    private static System.Threading.SemaphoreSlim? _deliveryTurns;
+    private static DeliveryGate? _deliveryTurns;
     private static readonly System.Threading.SemaphoreSlim VrDeliveryTurns = new(2, 2);
 
-    private static System.Threading.SemaphoreSlim DeliveryTurns => System.Threading.LazyInitializer.EnsureInitialized(ref _deliveryTurns,
-        () => new System.Threading.SemaphoreSlim(Lumora.Core.Engine.UseConstrainedResources ? 2 : System.Math.Clamp(Environment.ProcessorCount / 2, 2, 6)));
+    private static DeliveryGate DeliveryTurns => System.Threading.LazyInitializer.EnsureInitialized(ref _deliveryTurns,
+        () => new DeliveryGate(Lumora.Core.Engine.UseConstrainedResources ? 2 : System.Math.Clamp(Environment.ProcessorCount / 2, 2, 6)));
 
     // the wait for the main thread GPU upload holds no turn, a delivery gives it back through release first
     // held through it six textures stuck behind an imports mesh builds blocked every other decode for bloody minutes -xlinka
-    private static Task InTurn(Func<Action, Task> delivery) =>
+    // ranked = a picture that came over the wire, it waits in line nearest first, see DeliveryGate. null keeps the line
+    private static Task InTurn(Func<Action, Task> delivery, Lumora.Nexus.Cloud.Cdn.IContentRank? ranked = null) =>
         InTurn<bool>(async release =>
         {
             await delivery(release).ConfigureAwait(false);
             return true;
-        });
+        }, ranked);
 
-    private static async Task<T> InTurn<T>(Func<Action, Task<T>> delivery)
+    private static async Task<T> InTurn<T>(Func<Action, Task<T>> delivery, Lumora.Nexus.Cloud.Cdn.IContentRank? ranked = null)
     {
         var turns = DeliveryTurns;
-        await turns.WaitAsync().ConfigureAwait(false);
+        await turns.EnterAsync(ranked).ConfigureAwait(false);
         // Check after the wait so queued downloads also slow down when a VR join starts.
         bool paced = Lumora.Core.Engine.PaceVrLoads;
         if (paced)
@@ -931,6 +1061,84 @@ public class TextureAsset : ImplementableAsset<ITextureAssetHook>
         finally
         {
             Release();
+        }
+    }
+
+    // DOWNLOADED PICTURES DECODE NEAREST FIRST
+    // a joiner's downloads all land in the first seconds and took the decode turns in the order they arrived, the
+    // thing in front of you behind a picture across the map. a downloaded picture's place in the line goes to the
+    // nearest downloaded one waiting, by the rank the renderers publish, read again at every turn so walking up moves a
+    // picture forward. a picture already on disk keeps its place, so local loads go exactly as before, and nothing is
+    // skipped, a far one gets its turn once the nearer ones are served -xlinka
+    private sealed class DeliveryGate
+    {
+        private readonly object _lock = new();
+        private readonly System.Collections.Generic.LinkedList<Waiter> _line = new();
+        private int _free;
+
+        public DeliveryGate(int turns) => _free = turns;
+
+        public int Free
+        {
+            get
+            {
+                lock (_lock)
+                    return _free;
+            }
+        }
+
+        private sealed class Waiter(Lumora.Nexus.Cloud.Cdn.IContentRank? rank)
+        {
+            public readonly Lumora.Nexus.Cloud.Cdn.IContentRank? Rank = rank;
+            public readonly TaskCompletionSource<bool> Granted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        public Task EnterAsync(Lumora.Nexus.Cloud.Cdn.IContentRank? rank)
+        {
+            lock (_lock)
+            {
+                if (_free > 0 && _line.Count == 0)
+                {
+                    _free--;
+                    return Task.CompletedTask;
+                }
+                var waiter = new Waiter(rank);
+                _line.AddLast(waiter);
+                return waiter.Granted.Task;
+            }
+        }
+
+        public void Release()
+        {
+            Waiter granted;
+            lock (_lock)
+            {
+                var head = _line.First;
+                if (head == null)
+                {
+                    _free++;
+                    return;
+                }
+                if (head.Value.Rank != null)
+                {
+                    var pick = head;
+                    double best = head.Value.Rank.Rank;
+                    for (var node = head.Next; node != null; node = node.Next)
+                    {
+                        if (node.Value.Rank is { } rank && rank.Rank < best)
+                        {
+                            best = rank.Rank;
+                            pick = node;
+                        }
+                    }
+                    // the nearest takes the head's place, the head takes the nearest's, local ones never move
+                    if (pick != head)
+                        (head.Value, pick.Value) = (pick.Value, head.Value);
+                }
+                granted = head.Value;
+                _line.RemoveFirst();
+            }
+            granted.Granted.TrySetResult(true);
         }
     }
 

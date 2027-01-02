@@ -199,7 +199,13 @@ public class SyncController
 	// RefID order like a full batch goes out, owners ahead of what each owns. read off the paged map in that order, the
 	// sync thread sorting every replicated id held the world lock for the joiner's first slice - xlinka
 	internal (ulong[] Keys, SyncElement[] Elements) SnapshotReplicated()
-		=> syncElements.InIdOrder(static element => !element.IsLocalElement);
+		=> syncElements.InIdOrder(Replicated);
+
+	internal static readonly Predicate<SyncElement> Replicated = static element => !element.IsLocalElement;
+
+	// the same set and order as SnapshotReplicated, walked a slice at a time, see RefIdMap.View. only the page keys are
+	// taken now -xlinka
+	internal RefIdMap<SyncElement>.Cursor WalkReplicated() => syncElements.OpenView().Start();
 
 	public void EncodeFull(RefID id, BinaryMessageBatch syncMessage)
 	{
@@ -364,6 +370,18 @@ public class SyncController
 		element.IsLoading = true;
 		lock (_heldLoadingLock)
 			_heldLoading.Add(element);
+	}
+
+	// a batch that makes a whole body holds tens of thousands of members, room for them in one go instead of doubling up
+	// to it. new members come with about a record each, so the batch's record count sizes it -xlinka
+	internal void ReserveHeldLoading(int more)
+	{
+		lock (_heldLoadingLock)
+		{
+			int wanted = _heldLoading.Count + more;
+			if (wanted > _heldLoading.Capacity)
+				_heldLoading.Capacity = wanted;
+		}
 	}
 
 	internal void ReleaseHeldLoading(Func<RefID, bool> isPending)

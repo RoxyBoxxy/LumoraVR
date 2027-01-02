@@ -4,6 +4,7 @@
 using System.Collections.Generic;
 using Godot;
 using Lumora.Core;
+using Lumora.Core.Components;
 
 namespace Lumora.Godot.Hooks;
 
@@ -29,6 +30,57 @@ public static class SkyEnvironment
         public float Brightness;
         public float Contrast;
         public float Saturation;
+        // the grade after the curve, null when there is none
+        public Texture3D? Lut;
+
+        // the world's glow before the viewer's own Bloom scales it, see WriteBloom
+        public float BloomIntensity;
+        public float BloomThreshold;
+        public float BloomSoftness;
+        public float BloomClamp;
+        public PostBloomLevels BloomLevels;
+        public global::Godot.Environment.GlowBlendModeEnum BloomBlend;
+        // the picture the glow is multiplied by, see PostGlowMap, and what that does to its intensity
+        public Texture2D? BloomMap;
+        public float BloomMapStrength;
+        public float BloomGain;
+
+        // times the viewer's own occlusion strength
+        public float OcclusionScale;
+        public float OcclusionRadius;
+
+        // on the eye or the camera, never World3D. light as the renderer's sensitivity, ISO 100 times 2^EV
+        public bool AutoExposure;
+        public float ExposureMinSensitivity;
+        public float ExposureMaxSensitivity;
+        public float ExposureSpeed;
+        public float ExposureScale;
+
+        // on the desktop eye and on cameras, never in a headset, see WriteAttributes. metres
+        public bool DepthOfField;
+        public bool NearBlur;
+        public bool FarBlur;
+        public float FarBlurStart;
+        public float FarBlurRamp;
+        public float NearBlurStart;
+        public float NearBlurRamp;
+        public float BlurAmount;
+
+        // drawn over the eye's view by ScreenEffectQuads, never on cameras
+        public float VignetteReach;
+        public float VignetteSoftness;
+        public float VignetteRoundness;
+        public bool VignetteRounded;
+        public Vector2 VignetteCenter;
+        public Vector3 VignetteColor;
+        public Texture2D? VignetteMask;
+        // how far the Mask's shade has faded in over the shape, and how much of it shows
+        public float VignetteMasked;
+        public float VignetteOpacity;
+        public float GrainAmount;
+        public float GrainSize;
+        public bool GrainColored;
+        public float Aberration;
     }
 
     private sealed class GradeClaim
@@ -44,6 +96,14 @@ public static class SkyEnvironment
 
     // false while the viewer has world post processing off, effects read it every frame
     public static bool WorldPostAllowed => !CurrentPost.WorldPostOff;
+
+    // bumped whenever the environment the eyes draw with changes, a camera holding its own copy takes a new one
+    public static int Version { get; private set; }
+
+    // the environment drawing the focused world, null before the node exists
+    public static global::Godot.Environment? EyeEnvironment
+        => _node != null && GodotObject.IsInstanceValid(_node) && _node.Environment is { } environment
+            && GodotObject.IsInstanceValid(environment) ? environment : null;
 
     // last ApplyPostSettings write so an environment built later, sky claim or camera, starts from the same stack and
     // not the scene files
@@ -144,6 +204,7 @@ public static class SkyEnvironment
 
         if (worldPostFlipped)
             Resolve();
+        Version++;
     }
 
     // cameras and planar views with post on take the viewer's stack and the focused world's grade, a photo looks like
@@ -155,39 +216,28 @@ public static class SkyEnvironment
             WriteGrade(environment, in grade);
     }
 
+    // a camera's own grade, its world's look where it stands, see WorldLook.GradeAt. null draws plain
+    public static void WritePost(global::Godot.Environment environment, WorldGrade? grade)
+    {
+        WritePost(environment, CurrentPost);
+        WriteGradeOrLinear(environment, grade);
+    }
+
+    public static void WriteGradeOrLinear(global::Godot.Environment environment, WorldGrade? grade)
+    {
+        if (grade is { } own)
+            WriteGrade(environment, in own);
+        else
+            WriteLinear(environment);
+    }
+
     private static void WritePost(global::Godot.Environment environment, in PostSettings settings)
     {
         // linear out, no curve and no adjustment pass, both cost every pixel of both eyes and a world sets its own
         // grade
         // a world environment with its own curve goes back to linear here too -xlinka
-        WriteLinear(environment);
-
-        // zero turns the pass off, glow costs its blur chain whether or not anything feeds it
-        // standalone always off, 270 ms GPU a frame at 1504x1504 on a Pico 4 with the bloom chain on, christ -xlinka
+        WriteLinear(environment, in settings);
         bool screenEffects = GraphicsPolicy.AllowsScreenEffects;
-        environment.GlowEnabled = screenEffects && settings.Bloom > 0.001f;
-        environment.GlowIntensity = settings.Bloom;
-        // GlowBloom is the share of the WHOLE frame fed into glow, not only what clears the threshold, daft
-        // the scenes 0.05 lays a soft copy of every frame over itself, panel text and all
-        environment.GlowBloom = 0f;
-
-        // occlusion only darkens AMBIENT without LightAffect and a sunlit floor has almost none, default pass is
-        // invisible, useless
-        // Forward+ only, inert on the mobile renderer -xlinka
-        bool ao = screenEffects && settings.AmbientOcclusion > 0.001f;
-        environment.SsaoEnabled = ao;
-        if (ao)
-        {
-            float strength = System.Math.Clamp(settings.AmbientOcclusion, 0f, 1f);
-            environment.SsaoRadius = 1f;
-            environment.SsaoIntensity = strength * 3f;
-            environment.SsaoPower = 1.5f;
-            environment.SsaoDetail = 0.5f;
-            environment.SsaoHorizon = 0.06f;
-            environment.SsaoSharpness = 0.98f;
-            environment.SsaoLightAffect = strength;
-            environment.SsaoAOChannelAffect = strength;
-        }
 
         // SSIL at renderer defaults, 5 m radius and intensity 1, on/off only, godots docs treat it as a switch next
         // to the occlusion
@@ -201,12 +251,112 @@ public static class SkyEnvironment
             WriteGrade(environment, in grade);
     }
 
-    private static void WriteLinear(global::Godot.Environment environment)
+    private static void WriteLinear(global::Godot.Environment environment) => WriteLinear(environment, CurrentPost);
+
+    private static void WriteLinear(global::Godot.Environment environment, in PostSettings settings)
     {
         environment.TonemapMode = global::Godot.Environment.ToneMapper.Linear;
         environment.TonemapExposure = 1f;
         environment.TonemapWhite = 1f;
         environment.AdjustmentEnabled = false;
+        environment.AdjustmentColorCorrection = null;
+        WriteBloom(environment, in settings, null);
+        WriteOcclusion(environment, in settings, null);
+    }
+
+    // the viewer's Bloom scales whatever the world asks for and at 0 turns it off everywhere. a world without a
+    // BloomEffect glows at the viewer's strength with the plain settings every world had before - xlinka
+    private static void WriteBloom(global::Godot.Environment environment, in PostSettings settings, in WorldGrade? grade)
+    {
+        float intensity = settings.Bloom;
+        float threshold = 1f, softness = 2f, clamp = 12f;
+        var levels = PostBloomLevels.Plain;
+        var blend = global::Godot.Environment.GlowBlendModeEnum.Screen;
+        Texture2D? map = null;
+        float mapStrength = 0.8f;
+        if (grade is { } world)
+        {
+            intensity = world.BloomIntensity * (settings.Bloom / PostLook.PlainBloomIntensity) * world.BloomGain;
+            threshold = world.BloomThreshold;
+            softness = world.BloomSoftness;
+            clamp = world.BloomClamp;
+            levels = world.BloomLevels;
+            blend = world.BloomBlend;
+            if (world.BloomMap is { } picture)
+            {
+                map = picture;
+                mapStrength = world.BloomMapStrength;
+            }
+        }
+
+        // zero turns the pass off, glow costs its blur chain whether or not anything feeds it
+        // standalone always off, 270 ms GPU a frame at 1504x1504 on a Pico 4 with the bloom chain on, christ -xlinka
+        bool on = GraphicsPolicy.AllowsScreenEffects && intensity > 0.001f;
+        if (environment.GlowEnabled != on)
+            environment.GlowEnabled = on;
+        intensity = float.IsFinite(intensity) ? System.Math.Clamp(intensity, 0f, 16f) : 0f;
+        if (environment.GlowIntensity != intensity)
+            environment.GlowIntensity = intensity;
+        // GlowBloom is the share of the WHOLE frame fed into glow, not only what clears the threshold, daft
+        // the scenes 0.05 lays a soft copy of every frame over itself, panel text and all
+        if (environment.GlowBloom != 0f)
+            environment.GlowBloom = 0f;
+        // the glow ramps in from threshold to threshold + softness
+        if (environment.GlowHdrThreshold != threshold)
+            environment.GlowHdrThreshold = threshold;
+        if (environment.GlowHdrScale != softness)
+            environment.GlowHdrScale = softness;
+        if (environment.GlowHdrLuminanceCap != clamp)
+            environment.GlowHdrLuminanceCap = clamp;
+        for (int i = 0; i < PostBloomLevels.Count; i++)
+        {
+            if (environment.GetGlowLevel(i) != levels[i])
+                environment.SetGlowLevel(i, levels[i]);
+        }
+        if (environment.GlowBlendMode != blend)
+            environment.GlowBlendMode = blend;
+        if (!ReferenceEquals(environment.GlowMap, map))
+            environment.GlowMap = map;
+        if (environment.GlowMapStrength != mapStrength)
+            environment.GlowMapStrength = mapStrength;
+    }
+
+    // the viewer decides whether there is any occlusion and how strong, a world only scales it and sets its reach
+    private static void WriteOcclusion(global::Godot.Environment environment, in PostSettings settings, in WorldGrade? grade)
+    {
+        float scale = 1f, radius = 1f;
+        if (grade is { } world)
+        {
+            scale = world.OcclusionScale;
+            radius = world.OcclusionRadius;
+        }
+
+        // occlusion only darkens AMBIENT without LightAffect and a sunlit floor has almost none, default pass is
+        // invisible, useless
+        // Forward+ only, inert on the mobile renderer -xlinka
+        bool ao = GraphicsPolicy.AllowsScreenEffects && settings.AmbientOcclusion > 0.001f && scale > 0.001f;
+        if (environment.SsaoEnabled != ao)
+            environment.SsaoEnabled = ao;
+        if (!ao)
+            return;
+        float strength = System.Math.Clamp(settings.AmbientOcclusion, 0f, 1f);
+        float intensity = System.Math.Clamp(strength * 3f * scale, 0f, 16f);
+        if (environment.SsaoRadius != radius)
+            environment.SsaoRadius = radius;
+        if (environment.SsaoIntensity != intensity)
+            environment.SsaoIntensity = intensity;
+        if (environment.SsaoPower != 1.5f)
+            environment.SsaoPower = 1.5f;
+        if (environment.SsaoDetail != 0.5f)
+            environment.SsaoDetail = 0.5f;
+        if (environment.SsaoHorizon != 0.06f)
+            environment.SsaoHorizon = 0.06f;
+        if (environment.SsaoSharpness != 0.98f)
+            environment.SsaoSharpness = 0.98f;
+        if (environment.SsaoLightAffect != strength)
+            environment.SsaoLightAffect = strength;
+        if (environment.SsaoAOChannelAffect != strength)
+            environment.SsaoAOChannelAffect = strength;
     }
 
     // the adjustment pass costs every pixel of both eyes, so it only runs when it changes something - xlinka
@@ -215,7 +365,8 @@ public static class SkyEnvironment
         environment.TonemapMode = grade.Tonemap;
         environment.TonemapExposure = grade.Exposure;
         environment.TonemapWhite = grade.White;
-        bool adjust = grade.Brightness != 1f || grade.Contrast != 1f || grade.Saturation != 1f;
+        // the table rides the same pass, the renderer only reads it with the adjustments on
+        bool adjust = grade.Brightness != 1f || grade.Contrast != 1f || grade.Saturation != 1f || grade.Lut != null;
         environment.AdjustmentEnabled = adjust;
         if (adjust)
         {
@@ -223,6 +374,112 @@ public static class SkyEnvironment
             environment.AdjustmentContrast = grade.Contrast;
             environment.AdjustmentSaturation = grade.Saturation;
         }
+        if (!ReferenceEquals(environment.AdjustmentColorCorrection, grade.Lut))
+            environment.AdjustmentColorCorrection = grade.Lut;
+        WriteBloom(environment, CurrentPost, grade);
+        WriteOcclusion(environment, CurrentPost, grade);
+    }
+
+    private static global::Godot.CameraAttributesPractical? _eyeAttributes;
+    private static Camera3D? _attributedEye;
+
+    // the focused world's AutoExposure and DepthOfField on the camera the eyes draw from, never World3D, and never over
+    // attributes something else put on it, then its screen effects over the view. once a frame from WorldLook's ticker,
+    // the eye moves between the desktop and headset cameras without telling anyone
+    public static void TendEye()
+    {
+        var viewer = Helpers.RenderHelper.ViewerCamera?.Invoke();
+        if (viewer != null && (!GodotObject.IsInstanceValid(viewer) || !viewer.IsInsideTree()))
+            viewer = null;
+        // in a headset the eyes focus for themselves, a fixed focus there is uncomfortable
+        bool blurs = viewer != null && !OnHeadset(viewer);
+        Camera3D? eye = null;
+        if (viewer != null && GraphicsPolicy.AllowsScreenEffects
+            && (_activeGrade is { AutoExposure: true } || (blurs && _activeGrade is { DepthOfField: true }))
+            && (viewer.Attributes == null || ReferenceEquals(viewer.Attributes, _eyeAttributes)))
+            eye = viewer;
+        if (_attributedEye != null && !ReferenceEquals(_attributedEye, eye))
+        {
+            if (GodotObject.IsInstanceValid(_attributedEye) && ReferenceEquals(_attributedEye.Attributes, _eyeAttributes))
+                _attributedEye.Attributes = null;
+            _attributedEye = null;
+        }
+        if (eye != null)
+        {
+            WriteAttributes(eye, ref _eyeAttributes, _activeGrade, blurs);
+            _attributedEye = eye;
+        }
+        ScreenEffectQuads.Tend(_activeGrade, viewer);
+    }
+
+    private static bool OnHeadset(Camera3D camera) => camera is XRCamera3D && camera.GetViewport() is { UseXR: true };
+
+    // a camera's AutoExposure and, where it may blur, DepthOfField from its grade. a grade with neither takes the
+    // attributes off. held is that camera's own
+    public static void WriteAttributes(Camera3D lens, ref global::Godot.CameraAttributesPractical? held, WorldGrade? grade,
+        bool depthOfField)
+    {
+        bool screenEffects = GraphicsPolicy.AllowsScreenEffects;
+        bool adapts = screenEffects && grade is { AutoExposure: true };
+        bool blurs = screenEffects && depthOfField && grade is { DepthOfField: true };
+        if (!adapts && !blurs)
+        {
+            if (held != null && ReferenceEquals(lens.Attributes, held))
+                lens.Attributes = null;
+            return;
+        }
+        var own = grade.GetValueOrDefault();
+        var attributes = held ??= new global::Godot.CameraAttributesPractical();
+        if (lens.Attributes != null && !ReferenceEquals(lens.Attributes, attributes))
+            return;
+        bool fresh = !ReferenceEquals(lens.Attributes, attributes);
+
+        if (adapts)
+        {
+            if (attributes.AutoExposureMinSensitivity != own.ExposureMinSensitivity)
+                attributes.AutoExposureMinSensitivity = own.ExposureMinSensitivity;
+            if (attributes.AutoExposureMaxSensitivity != own.ExposureMaxSensitivity)
+                attributes.AutoExposureMaxSensitivity = own.ExposureMaxSensitivity;
+            if (attributes.AutoExposureSpeed != own.ExposureSpeed)
+                attributes.AutoExposureSpeed = own.ExposureSpeed;
+            if (attributes.AutoExposureScale != own.ExposureScale)
+                attributes.AutoExposureScale = own.ExposureScale;
+            // off and on again so the renderer measures this view afresh, not easing from wherever it was left
+            if (fresh && attributes.AutoExposureEnabled)
+                attributes.AutoExposureEnabled = false;
+            if (!attributes.AutoExposureEnabled)
+                attributes.AutoExposureEnabled = true;
+        }
+        else if (attributes.AutoExposureEnabled)
+        {
+            attributes.AutoExposureEnabled = false;
+        }
+
+        bool far = blurs && own.FarBlur;
+        bool near = blurs && own.NearBlur;
+        if (attributes.DofBlurFarEnabled != far)
+            attributes.DofBlurFarEnabled = far;
+        if (attributes.DofBlurNearEnabled != near)
+            attributes.DofBlurNearEnabled = near;
+        if (blurs)
+        {
+            // a ramp of 0 or less is the renderer's physical blur, a hard edge is the shortest ramp instead
+            float farRamp = System.Math.Max(own.FarBlurRamp, 0.001f);
+            float nearRamp = System.Math.Max(own.NearBlurRamp, 0.001f);
+            if (attributes.DofBlurFarDistance != own.FarBlurStart)
+                attributes.DofBlurFarDistance = own.FarBlurStart;
+            if (attributes.DofBlurFarTransition != farRamp)
+                attributes.DofBlurFarTransition = farRamp;
+            if (attributes.DofBlurNearDistance != own.NearBlurStart)
+                attributes.DofBlurNearDistance = own.NearBlurStart;
+            if (attributes.DofBlurNearTransition != nearRamp)
+                attributes.DofBlurNearTransition = nearRamp;
+            if (attributes.DofBlurAmount != own.BlurAmount)
+                attributes.DofBlurAmount = own.BlurAmount;
+        }
+
+        if (fresh)
+            lens.Attributes = attributes;
     }
 
     public static string DescribeRendering(Node anyNodeInTree)
@@ -324,6 +581,7 @@ public static class SkyEnvironment
             _node.Environment = target;
         ApplyAmbient(target, focused);
         ApplyGrade(target, focused);
+        Version++;
     }
 
     // re-claiming with the same owner replaces its grade
@@ -343,7 +601,7 @@ public static class SkyEnvironment
             existing.World = world;
             existing.Grade = grade;
         }
-        Resolve();
+        Regrade();
     }
 
     public static void GradeReleased(object owner)
@@ -353,7 +611,16 @@ public static class SkyEnvironment
             if (_gradeClaims.RemoveAll(claim => ReferenceEquals(claim.Owner, owner)) == 0)
                 return;
         }
-        Resolve();
+        Regrade();
+    }
+
+    // a grade moving changes nothing else the eyes draw with, so no full resolve and no Version bump. a zone being
+    // walked through regrades every frame and every camera would copy the eye environment again each time - xlinka
+    private static void Regrade()
+    {
+        if (_node == null || !GodotObject.IsInstanceValid(_node))
+            return;
+        ApplyGrade(_node.Environment, _focus?.FocusedWorld);
     }
 
     // the focused world's grade on the environment that draws it, the one graded before goes back to plain linear

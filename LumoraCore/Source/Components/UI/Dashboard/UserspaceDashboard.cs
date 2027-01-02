@@ -12,6 +12,7 @@ using Lumora.Core.Components.Import;
 using Lumora.Core.Components.Interaction;
 using Lumora.Core.Components.Meshes;
 using Lumora.Core.Components.Touch;
+using Lumora.Core.Components.UI.Feedback;
 using Lumora.Core.Input;
 using Lumora.Core.Localization;
 using Lumora.Core.Math;
@@ -99,6 +100,16 @@ public class UserspaceDashboard : UIComponent
     private const float LeanSettle = 3f;
     private const float LeanDown = 40f;
     private const float LeanUp = 80f;
+    // one hold of the by hand dash. it leans only once carried this many degrees up or down from where it was gripped
+    private bool _carrySeen;
+    private bool _carryLeaning;
+    private float _carryFrom;
+    private const float CarryLeanStart = 3f;
+    // degrees off eye level, upright inside one band, facing the eyes past two, faded in between
+    private const float LevelBand = 5f;
+    private const float CarryLeanEase = 12f;
+    // cos 80, the steepest the lean goes
+    private const float SteepShare = 0.1736f;
     private float3 _anchorPosition;
     private floatQ _anchorRotation = floatQ.Identity;
     private float3 _anchorTargetPosition;
@@ -437,26 +448,26 @@ public class UserspaceDashboard : UIComponent
 
     // placed off the anchor at the saved distance, height, turn and size, all in the user's own metres so it reads
     // the same at any size
-    // faces the eyes. a held dash rides the hand -xlinka
+    // faces the eyes. a held dash rides the hand
+    // turned about the users up before the lean, leaning first then turning rolls it crooked off to the side -xlinka
     private void PlaceRelativeToAnchor(float3 anchorPosition, floatQ anchorRotation)
     {
         if (_grabHandle is { IsGrabbed: true })
             return;
         float scale = PanelPlacement.UserspaceScale();
-        float distance = EngineSettings.DashDistance;
-        var offset = new float3(-distance * MathF.Sin(_turn), EngineSettings.DashHeight, -distance * MathF.Cos(_turn));
-        var turn = floatQ.AxisAngleRad(float3.Up, _turn);
+        var offset = new float3(0f, EngineSettings.DashHeight, -EngineSettings.DashDistance);
+        var settled = floatQ.Identity;
         float size = EngineSettings.DashSize;
         if (_settle < 1f)
         {
             float t = _settle * _settle * (3f - 2f * _settle);
             offset = float3.Lerp(_settleOffset, offset, t);
-            turn = floatQ.Slerp(_settleTurn, turn, t);
+            settled = floatQ.Slerp(_settleTurn, settled, t);
             size = _settleSize + (size - _settleSize) * t;
         }
-        var leaned = anchorRotation * Leaning(_lean);
+        var leaned = anchorRotation * floatQ.AxisAngleRad(float3.Up, _turn) * Leaning(_lean);
         Slot.GlobalPosition = anchorPosition + leaned * (offset * scale);
-        Slot.GlobalRotation = leaned * turn;
+        Slot.GlobalRotation = leaned * settled;
         var local = float3.One * (size * scale);
         if (Slot.LocalScale.Value != local)
             Slot.LocalScale.Value = local;
@@ -468,6 +479,7 @@ public class UserspaceDashboard : UIComponent
     // that moved nothing writes nothing -xlinka
     private void OnLetGo(IGrabbable _)
     {
+        _carrySeen = false;
         if (IsDestroyed || Slot == null || !IsOpen.Value || Engine.Current?.InputInterface?.IsVRActive != true)
             return;
         float scale = PanelPlacement.UserspaceScale();
@@ -475,32 +487,81 @@ public class UserspaceDashboard : UIComponent
         bool sized = float.IsFinite(size) && size > 0f;
         if (sized)
             Keep(size, EngineSettings.DashSize, v => EngineSettings.DashSize = v);
-        if (Freeform.Value || !_anchorValid)
-            return;
-        var inverse = _anchorRotation.Inverse;
-        // by hand keeps the lean it was let go at, the rest keep theirs and only take the place - xlinka
-        if (EngineSettings.DashTilt == EngineSettings.DashLean.ByHand)
+        // by hand keeps the lean it was let go at, freeform too so the next open leans the same, never the roll. the
+        // rest keep theirs and only take the place - xlinka
+        bool byHand = EngineSettings.DashTilt == EngineSettings.DashLean.ByHand;
+        if (Freeform.Value)
         {
-            var facing = inverse * (Slot.GlobalRotation * float3.Backward);
-            float held = MathF.Asin(System.Math.Clamp(facing.y / MathF.Max(facing.Length, 1e-6f), -1f, 1f)) * (180f / MathF.PI);
-            if (float.IsFinite(held))
-            {
-                Keep(held, EngineSettings.DashPitch, v => EngineSettings.DashPitch = v);
-                _lean = _leanTarget = EngineSettings.DashPitch;
-            }
-        }
-        inverse = (_anchorRotation * Leaning(_lean)).Inverse;
-        var offset = inverse * (Slot.GlobalPosition - _anchorPosition) * (1f / scale);
-        if (!float.IsFinite(offset.x) || !float.IsFinite(offset.y) || !float.IsFinite(offset.z))
+            if (byHand)
+                KeepHeldLean(PanelPlacement.PersonFrame());
             return;
+        }
+        if (!_anchorValid)
+            return;
+        if (byHand && KeepHeldLean(_anchorRotation))
+            _lean = _leanTarget = EngineSettings.DashPitch;
+        var level = _anchorRotation.Inverse * (Slot.GlobalPosition - _anchorPosition) * (1f / scale);
+        if (!float.IsFinite(level.x) || !float.IsFinite(level.y) || !float.IsFinite(level.z))
+            return;
+        // near straight up or down the side the dash is on swings round with every tremble, its own facing says the
+        // turn there
+        var round = level;
+        if (level.x * level.x + level.z * level.z < level.LengthSquared * SteepShare * SteepShare)
+            round = _anchorRotation.Inverse * (Slot.GlobalRotation * float3.Backward);
+        _turn = round.x * round.x + round.z * round.z > 1e-8f
+            ? System.Math.Clamp(MathF.Atan2(-round.x, -round.z), -MaxTurn, MaxTurn) : 0f;
+        var inverse = (_anchorRotation * floatQ.AxisAngleRad(float3.Up, _turn) * Leaning(_lean)).Inverse;
+        var offset = inverse * (Slot.GlobalPosition - _anchorPosition) * (1f / scale);
         float distance = MathF.Sqrt(offset.x * offset.x + offset.z * offset.z);
-        _turn = distance > 1e-4f ? System.Math.Clamp(MathF.Atan2(-offset.x, -offset.z), -MaxTurn, MaxTurn) : 0f;
         Keep(distance, EngineSettings.DashDistance, v => EngineSettings.DashDistance = v);
         Keep(offset.y, EngineSettings.DashHeight, v => EngineSettings.DashHeight = v);
         _settleOffset = offset;
         _settleTurn = (inverse * Slot.GlobalRotation).Normalized;
         _settleSize = sized ? size : EngineSettings.DashSize;
         _settle = 0f;
+    }
+
+    // pitch about the frame's level, roll about its own face never counts
+    private bool KeepHeldLean(in floatQ level)
+    {
+        var facing = level.Inverse * (Slot.GlobalRotation * float3.Backward);
+        float held = MathF.Asin(System.Math.Clamp(facing.y / MathF.Max(facing.Length, 1e-6f), -1f, 1f)) * (180f / MathF.PI);
+        if (!float.IsFinite(held))
+            return false;
+        Keep(held, EngineSettings.DashPitch, v => EngineSettings.DashPitch = v);
+        return true;
+    }
+
+    // by hand, a dash carried well above or below the eyes leans to face them. pitch only so it never ends up
+    // crooked, only the hold changes it and head turns never reach it. the carrying pointer calls this straight
+    // after placing its holder, a free turn is left to the wrist -xlinka
+    internal void LeanWhileCarried(Grabber? by, float delta)
+    {
+        if (by == null || _grabHandle is not { IsGrabbed: true } handle || !ReferenceEquals(handle.Grabber, by)
+            || !IsOpen.Value || OnStand || Freeform.Value || EngineSettings.DashTilt != EngineSettings.DashLean.ByHand
+            || !TryGetFocusedViewPose(out var eyes, out _))
+            return;
+        var person = PanelPlacement.PersonFrame();
+        var toDash = person.Inverse * (Slot.GlobalPosition - eyes);
+        float flat = MathF.Sqrt(toDash.x * toDash.x + toDash.z * toDash.z);
+        if (!(flat > 1e-4f))
+            return;
+        float up = MathF.Atan2(toDash.y, flat) * (180f / MathF.PI);
+        if (!_carrySeen)
+        {
+            _carrySeen = true;
+            _carryLeaning = false;
+            _carryFrom = up;
+        }
+        if (MathF.Abs(up - _carryFrom) >= CarryLeanStart)
+            _carryLeaning = true;
+        if (!_carryLeaning)
+            return;
+        float fade = System.Math.Clamp((MathF.Abs(up) - LevelBand) / LevelBand, 0f, 1f);
+        float lean = SettingsCatalog.DashPitch.Clamp(up * fade * fade * (3f - 2f * fade));
+        var now = Slot.GlobalRotation;
+        var wanted = PanelPlacement.YawOf(now) * Leaning(lean);
+        Slot.GlobalRotation = floatQ.Slerp(now, wanted, 1f - MathF.Exp(-CarryLeanEase * MathF.Max(delta, 0f))).Normalized;
     }
 
     // every write saves the store and goes to the account, and a key left at its default stays out of both
@@ -929,6 +990,8 @@ public class UserspaceDashboard : UIComponent
     {
         if (KeyScreen is IDashboardKeyInput k && k.ConsumeKey(key))
             return true;
+        if (key == DashboardKey.DeleteWord)
+            return FeedSearchBackspace();
         if (key == DashboardKey.Copy && KeyScreen is IDashboardKeyInput { HasFieldFocus: true, CopyText: { } copied })
         {
             Engine.Current?.InputInterface?.ClipboardText?.SetText(copied);
@@ -1240,6 +1303,7 @@ public class UserspaceDashboard : UIComponent
         dash.AddScreen<ProfileScreen>(PeopleLocale.EditProfile.Resolve(), ActionColour.Of(ActionColour.Profile), showInNav: false, icon: "pencil");
         dash.AddScreen<InventoryScreen>("Dash.Screen.Inventory".AsLocale("Inventory").Resolve(), ActionColour.Of(ActionColour.Inventory),
             icon: "inventory");
+        dash.AddScreen<MarketScreen>(MarketLocale.Title.Resolve(), ActionColour.Of(ActionColour.Market), icon: "market");
         dash.AddScreen<SessionScreen>("Dash.Screen.Session".AsLocale("Session").Resolve(), ActionColour.Of(ActionColour.Session), icon: "session");
         // only where the desktop can be reached, so not under Wine and not without a display server -xlinka
         if (Lumora.Core.Desktop.DesktopPlatform.IsSupported)
@@ -1252,6 +1316,8 @@ public class UserspaceDashboard : UIComponent
         // opened from the workspace Debug card, not the dock
         dash.AddScreen<DebugScreen>("Dash.Screen.Debug".AsLocale("Debug").Resolve(), ActionColour.Of(ActionColour.Debug),
             showInNav: false, icon: "debug");
+        // opened from the feedback rows in settings and the prompt after an unclean close, not the dock
+        dash.AddScreen<FeedbackScreen>(FeedbackLocale.Section.Resolve(), ActionColour.Of(ActionColour.Bug), showInNav: false, icon: "chat");
         dash.AddScreen<ExitScreen>("Dash.Screen.Exit".AsLocale("Exit").Resolve(), ActionColour.Destroy, icon: "exit", dockGroup: 2);
 
         // app windows and detached panels are per-run, start on Home with all apps closed even with an old saved

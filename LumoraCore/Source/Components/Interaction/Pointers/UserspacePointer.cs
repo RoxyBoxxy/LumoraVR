@@ -94,7 +94,10 @@ public sealed class UserspacePointer : Component
 
         // child slot not this one, the beam has to leave from the world hands point at the tool holder and this slot
         // is the tracked controller -xlinka
-        _laserSlot = Slot.FindChild("Laser", recursive: false) ?? Slot.AddSlot("Laser");
+        // middleman touched this -lillypk
+        var laserParent = Slot.FindChild("OffsetMiddleMan", recursive: false) ?? Slot;
+        _laserSlot = laserParent.FindChild("Laser", recursive: false)
+            ?? Slot.FindChild("Laser", recursive: false) ?? laserParent.AddSlot("Laser");
         _laser = _laserSlot.GetComponent<InteractionBeam>() ?? _laserSlot.AttachComponent<InteractionBeam>();
         _laser.ControllerSide.Value = Side.Value;
         _laser.SetRole(InteractionBeam.Role.Userspace);
@@ -218,6 +221,9 @@ public sealed class UserspacePointer : Component
             && portal.TryTouchProject(_laser.RayOrigin, _laser.RayDirection, float.PositiveInfinity, out var onDash))
             _holdDistance = MathF.Max(AtTheirSize(MinHoldDistance), onDash.Distance);
         PlaceHolder(!_freePanelCarry && CarriesPanel());
+        // right after the holder lands, late updates run in the order things were made, not by update order
+        if (!_freeRotation)
+            UserspaceDashboard.LocalInstance?.LeanWhileCarried(_grabber, delta);
     }
 
     private void PlaceHolder(bool facesDash)
@@ -604,6 +610,8 @@ public sealed class UserspacePointer : Component
     {
         if (_grabber == null || !TryUserFrame(out var head, out var headRotation, out var rootUp))
             return;
+        // holder rode the hand since the late pass, put it where the late pass will or the straighten keeps the wobble
+        PlaceHolder(!_freePanelCarry && CarriesPanel());
         bool vr = Engine.Current?.InputInterface?.IsVRActive == true;
         foreach (var item in _grabber.GrabbedObjects)
         {

@@ -16,6 +16,9 @@ public class FontAsset : ImplementableAsset<IFontAssetHook>
     // bumps whenever the atlas gains a glyph, text shaping caches against it -xlinka
     public int CacheGeneration => Hook?.CacheGeneration ?? 0;
 
+    // a text whose glyphs all come from this font only has to look again when this moves -xlinka
+    public int AtlasEpoch => Hook?.AtlasEpoch ?? 0;
+
     // shipped fonts and fonts the user points at on disk load from the file
     // fonts in the asset database are sealed there, so read the bytes through the db and hand them over in memory
     protected override async Task LoadSelf()
@@ -62,6 +65,24 @@ public class FontAsset : ImplementableAsset<IFontAssetHook>
     }
 
     public virtual void RequestGlyph(int codepoint, float size) => Hook?.RequestGlyph(codepoint, size);
+
+    // drawn off the game's threads, see IFontAssetHook.RequestGlyphInBackground
+    public virtual void RequestGlyphInBackground(int codepoint, float size) => Hook?.RequestGlyphInBackground(codepoint, size);
+
+    public bool GlyphPending(int codepoint) => Hook?.GlyphPending(codepoint) ?? false;
+
+    // see IFontAssetHook.TryGetCluster, the key then goes to TryGetGlyph and RequestGlyph like a codepoint
+    public bool TryGetCluster(string cluster, out int key)
+    {
+        if (Hook != null)
+            return Hook.TryGetCluster(cluster, out key);
+        key = 0;
+        return false;
+    }
+
+    public bool ClusterPending(string cluster) => Hook?.ClusterPending(cluster) ?? false;
+
+    public void RequestCluster(string cluster) => Hook?.RequestCluster(cluster);
 
     public virtual float GetLineHeight(float size) => Hook?.GetLineHeight(size) ?? size;
     public virtual float GetAscent(float size) => Hook?.GetAscent(size) ?? size * 0.8f;

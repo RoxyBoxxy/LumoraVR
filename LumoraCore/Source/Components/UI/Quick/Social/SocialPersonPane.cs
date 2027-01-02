@@ -54,6 +54,7 @@ internal sealed class SocialPersonPane
     private readonly List<(Slot Slot, RoundedPanel Plate, Text Word)> _tags = new();
     private readonly Text _notice;
     private readonly Dictionary<Deed, BigAction> _deeds = new();
+    private Lumora.Nexus.Cloud.Cdn.MarketStore? _store;
 
     private readonly Slot _whereCard;
     private readonly Text _whereHead;
@@ -110,6 +111,7 @@ internal sealed class SocialPersonPane
         Edit,
         Write,
         Invite,
+        Store,
         Pin,
         More,
         KeepTop,
@@ -169,7 +171,7 @@ internal sealed class SocialPersonPane
         _face = new QuickFace(dash, faceBox, picture, behind: BigPaint.Card);
         _name = QuickCentre.Word(card, "Name", bold, 19f, DashTheme.Text).Shrinks();
         _pronouns = QuickCentre.Word(card, "Pronouns", regular, DashTheme.FontSmall, DashTheme.TextDim).Shrinks();
-        _tagRow = Centred(card, "Tags", 6f);
+        _tagRow = Wrapping(card, "Tags", 6f);
         _modeRow = Centred(card, "Mode", 7f);
         _dot = SettingsUI.Panel(QuickCentre.Box(_modeRow, "Dot", 9f, 9f), DashTheme.TextMuted, color.Transparent, 4.5f);
         _mode = QuickCentre.Word(_modeRow, "Word", semibold, DashTheme.FontSmall, DashTheme.Text);
@@ -264,6 +266,18 @@ internal sealed class SocialPersonPane
 
     private static Slot Centred(Slot parent, string name, float spacing = 0f) => QuickCentre.Strip(parent, name, spacing, MainAxisAlignment.Center);
 
+    // a plain row squeezes every chip till the words are dots once there are a few, wrapping keeps each one whole
+    private static Slot Wrapping(Slot parent, string name, float spacing)
+    {
+        var slot = parent.AddSlot(name);
+        slot.AttachComponent<RectTransform>();
+        var wrap = slot.AttachComponent<WrapLayout>();
+        wrap.Spacing.Value = spacing;
+        wrap.LineSpacing.Value = spacing;
+        wrap.RowJustify.Value = MainAxisAlignment.Center;
+        return slot;
+    }
+
     private static Text Head(Slot card, IAssetProvider<FontSet>? font)
         => QuickCentre.Word(card, "Head", font, DashTheme.FontSmall, DashTheme.TextDim, TextHorizontalAlignment.Left).Shrinks();
 
@@ -290,6 +304,7 @@ internal sealed class SocialPersonPane
         Add(Deed.Edit, "pencil", PeopleLocale.EditProfile, ActionColour.Of(ActionColour.Profile), BigAction.Look.Plain, () => QuickActions.Open<ProfileScreen>(_dash));
         Add(Deed.Write, "chat", SocialText.Write, ActionColour.Of(ActionColour.Messages), BigAction.Look.Plain, () => _page.Frame?.OpenChat(_id));
         Add(Deed.Invite, "plus", SocialText.Invite, ActionColour.Of(ActionColour.Invite), BigAction.Look.Plain, Invite);
+        Add(Deed.Store, "market", Market.MarketStoreLookup.StoreWord, ActionColour.Of(ActionColour.Market), BigAction.Look.Plain, OpenStore);
         // a main button in the window, in the small menu it sits under More
         if (_rich)
             AddTop();
@@ -323,6 +338,7 @@ internal sealed class SocialPersonPane
                 _note.Unfocus();
             _id = accountId;
             _profile = null;
+            _store = null;
             _failed = false;
             _more = false;
             _sentTo = string.Empty;
@@ -337,6 +353,36 @@ internal sealed class SocialPersonPane
         var social = Engine.Current?.Social;
         if (social != null && _id.Length > 0)
             Read(social, _id);
+        if (_id.Length > 0)
+            ReadStore(_id);
+    }
+
+    private async void ReadStore(string id)
+    {
+        var store = await Market.MarketStoreLookup.OfAsync(id);
+        _page.World?.RunInUpdates(0, () =>
+        {
+            if (_page.IsDestroyed || id != _id || ReferenceEquals(store, _store))
+                return;
+            _store = store;
+            _page.Redraw();
+        });
+    }
+
+    // your own goes to My store, anyone else's to the store page
+    private void OpenStore()
+    {
+        var store = _store;
+        if (store == null)
+            return;
+        bool self = store.OwnerId == Engine.Current?.Social?.SelfId;
+        MarketScreen.InDash(market =>
+        {
+            if (self)
+                market.OpenMine();
+            else
+                market.OpenStore(store.Id);
+        });
     }
 
     private async void Read(ISocialService social, string id)
@@ -521,6 +567,7 @@ internal sealed class SocialPersonPane
         Offer(Deed.Edit, self);
         Offer(Deed.Write, friend != null);
         Offer(Deed.Invite, friend != null);
+        Offer(Deed.Store, _store != null);
         if (friend != null)
             DrawInvite();
         bool pinned = QuickPins.Has(QuickPins.Kind.Friend, _id);
@@ -699,7 +746,7 @@ internal sealed class SocialPersonPane
             if (_rich && group.Represented)
                 role = role.Length > 0 ? SocialText.Pair(role, PeopleLocale.Represented.Resolve()).Resolve() : PeopleLocale.Represented.Resolve();
             _groups[i].Bind(group.Id, group.Name, role, group.IconHash, () =>
-                QuickActions.Open<GroupsScreen>(_dash, screen => screen.ShowGroup(group.Id)));
+                QuickActions.Open<GroupsScreen>(_dash, screen => screen.ShowGroup(group.Id)), hue: group.Color);
         }
         DrawBadges(known);
     }

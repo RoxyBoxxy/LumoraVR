@@ -7,7 +7,7 @@ namespace Lumora.Core.Components.Import;
 
 public static class UnityImportLocale
 {
-    public static readonly LocaleText Title = "Import.Unity.Title".AsLocale("Unity Package");
+    public static readonly LocaleText Title = "Import.Unity.Title".AsLocale("Package Import");
     public static readonly LocaleText Unpacking = "Import.Unity.Unpacking".AsLocale("Unpacking the package and finding its avatars and models...");
     public static LocaleText BringingIn(string? name) => "Import.Unity.BringingIn".AsLocale("Bringing in {0}...", name ?? string.Empty);
     public static readonly LocaleText Empty = "Import.Unity.Empty".AsLocale("The package holds no model or avatar to bring in.");
@@ -60,14 +60,14 @@ public static class UnityImportLocale
     public static LocaleText FuryLinks(int count)
         => "Import.Unity.LinksDetected".AsLocale("{0, plural, one {# armature link found} other {# armature links found}}", count);
     public static LocaleText FuryToggles(int count)
-        => "Import.Unity.FuryToggles".AsLocale("{0, plural, one {# VRCFury toggle} other {# VRCFury toggles}} (into the avatar's menu)", count);
+        => "Import.Unity.FuryToggles".AsLocale("{0, plural, one {# switch} other {# switches}} (into the avatar's menu)", count);
     public static LocaleText FuryGestures(int count)
-        => "Import.Unity.FuryGestures".AsLocale("{0, plural, one {# VRCFury gesture set} other {# VRCFury gesture sets}} (read from your fingers)", count);
+        => "Import.Unity.FuryGestures".AsLocale("{0, plural, one {# gesture set} other {# gesture sets}} (read from your fingers)", count);
     public static LocaleText Constraints(int count)
         => "Import.Unity.Constraints".AsLocale("{0, plural, one {# constraint} other {# constraints}}", count);
     public static LocaleText BodySolvers(int count)
         => "Import.Unity.BodySolvers".AsLocale("{0, plural, one {# body solver} other {# body solvers}} (the creature follows the body through them)", count);
-    public static LocaleText FuryLeftBehind(string features) => "Import.Unity.FuryLeftBehind".AsLocale("Not carried: VRCFury {0}", features);
+    public static LocaleText FuryLeftBehind(string features) => "Import.Unity.FuryLeftBehind".AsLocale("Not carried: {0}", features);
     public static readonly LocaleText AsAvatar = "Import.Unity.AsAvatar".AsLocale("Import as Avatar");
     public static readonly LocaleText AsObject = "Import.Unity.AsObject".AsLocale("Import as Object");
 
@@ -167,6 +167,34 @@ public static class UnityImportLocale
         => "Import.Unity.MirrorsShared".AsLocale("These switch their mirror for everyone, as they hold more than the mirror: {0}", names);
     public static LocaleText LiveControllers(int count)
         => "Import.Unity.LiveControllers".AsLocale("{0, plural, one {# live animator controller} other {# live animator controllers}}", count);
+    public static LocaleText PostUnseen(string names)
+        => "Import.Unity.PostUnseen".AsLocale("Post processing the world's camera does not take is left out: {0}", names);
+    public static LocaleText PostOff(string names)
+        => "Import.Unity.PostOff".AsLocale("Post processing switched off in the package is left out: {0}", names);
+    public static LocaleText PostNothing(string names)
+        => "Import.Unity.PostNothing".AsLocale("Post processing with nothing that comes in yet is left out: {0}", names);
+    public static LocaleText PostMeshShape(string names)
+        => "Import.Unity.PostMeshShape".AsLocale("Post processing zones shaped by a mesh are left out: {0}", names);
+    public static LocaleText PostWaiting(string effects)
+        => "Import.Unity.PostWaiting".AsLocale("Post processing effects that do not come in yet: {0}", effects);
+    public static LocaleText PostUnread(string settings)
+        => "Import.Unity.PostUnread".AsLocale("Colour grading settings that do not come in: {0}", settings);
+    public static LocaleText PostFilmic(string names)
+        => "Import.Unity.PostFilmic".AsLocale("Drawn with the Filmic tone curve in place of the package's own: {0}", names);
+    public static LocaleText PostFalloff(string names)
+        => "Import.Unity.PostFalloff".AsLocale("These zones fade in a straight line where the package faded them on a curve: {0}", names);
+    public static LocaleText PostUnreadEffects(string settings)
+        => "Import.Unity.PostUnreadEffects".AsLocale("Post processing settings that do not come in: {0}", settings);
+    public static LocaleText PostBloomApproximate(string names)
+        => "Import.Unity.PostBloomApproximate".AsLocale("Bloom strength and spread come in close but not exact: {0}", names);
+    public static LocaleText PostScreenApproximate(string names)
+        => "Import.Unity.PostScreenApproximate".AsLocale("Vignette and depth of field come in close but not exact: {0}", names);
+    public static LocaleText PostDepthDesktop(string names)
+        => "Import.Unity.PostDepthDesktop".AsLocale("Depth of field shows on desktop and on cameras, never in a headset: {0}", names);
+    public static LocaleText PostShapesBoxed(string names)
+        => "Import.Unity.PostShapesBoxed".AsLocale("Zones made of several colliders come in as one box round them: {0}", names);
+    public static LocaleText PostApproximate(string names)
+        => "Import.Unity.PostApproximate".AsLocale("Full range colour grading comes in close but not exact: {0}", names);
     public static readonly LocaleText Another = "Import.Unity.Another".AsLocale("Another");
 
     public static LocaleText Family(int count, in LocaleText family) => "Import.Unity.Family".AsLocale("{0} {1}", count, family);

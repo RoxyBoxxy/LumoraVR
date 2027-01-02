@@ -664,7 +664,8 @@ public partial class SkinnedMeshHook : ComponentHook<SkinnedMeshRenderer>, ILodR
                 {
                     _extraWorn = true;
                     int passes = _extraPasses.Collect(Owner.Materials, System.Math.Max(_submeshTotal, index + 1));
-                    if (passes == 1 && surface == 0)
+                    // while an item covers this body its pass has the overlay slot, the lone pass rides the chain
+                    if (passes == 1 && surface == 0 && !ItemPasses.Covers(Owner))
                     {
                         _extraPasses.Drop();
                         _extraOverlay = _extraPasses.Lone;
@@ -720,6 +721,7 @@ public partial class SkinnedMeshHook : ComponentHook<SkinnedMeshRenderer>, ILodR
     private void SetSurfaceMaterial(int surface, Material? material)
     {
         material = PlugMaterials.Filter(Owner, _meshInstance, surface, material);
+        material = PeopleScreenFilters.Filter(Owner, material);
         if (!ReferenceEquals(_meshInstance!.GetSurfaceOverrideMaterial(surface), material))
             _meshInstance.SetSurfaceOverrideMaterial(surface, material);
         if (_twin == null || !_twin.Alive || !ReferenceEquals(_twinMesh, _arrayMesh))
@@ -730,14 +732,17 @@ public partial class SkinnedMeshHook : ComponentHook<SkinnedMeshRenderer>, ILodR
             _twin.Shadow.SetSurfaceOverrideMaterial(surface, material);
     }
 
+    // an item's pass goes on the body and its eye-view twin while one covers them, never on the shadow copy, see
+    // ItemPasses
     private void SetOverlay(Material? overlay)
     {
-        if (!ReferenceEquals(_meshInstance!.MaterialOverlay, overlay))
-            _meshInstance.MaterialOverlay = overlay;
+        var drawn = ItemPasses.Overlay(Owner, overlay);
+        if (!ReferenceEquals(_meshInstance!.MaterialOverlay, drawn))
+            _meshInstance.MaterialOverlay = drawn;
         if (_twin == null || !_twin.Alive || !ReferenceEquals(_twinMesh, _arrayMesh))
             return;
-        if (!ReferenceEquals(_twin.Instance.MaterialOverlay, overlay))
-            _twin.Instance.MaterialOverlay = overlay;
+        if (!ReferenceEquals(_twin.Instance.MaterialOverlay, drawn))
+            _twin.Instance.MaterialOverlay = drawn;
         if (!ReferenceEquals(_twin.Shadow.MaterialOverlay, overlay))
             _twin.Shadow.MaterialOverlay = overlay;
     }
@@ -927,8 +932,9 @@ public partial class SkinnedMeshHook : ComponentHook<SkinnedMeshRenderer>, ILodR
             ? "is drawn unskinned in its bind pose from its own slot"
             : "is not drawn till one binds";
         string mesh = Owner.MeshAsset.Asset is { } asset ? $"its mesh has {asset.BoneCount} bones" : "its mesh carries bone weights";
+        string rig = _skeletonHook is { } skeletonHook ? $"; its rig {skeletonHook.DescribeBones()}" : string.Empty;
         LumoraLogger.Warn($"SkinnedMeshHook: '{Owner.Slot?.SlotName.Value}' {why} for {TellUnboundAfterMs / 1000} s and {drawn} "
-            + $"({mesh}; skeleton ref {SkeletonRefText()}, {Owner.Bones.Count} bone slots, first '{first?.SlotName.Value ?? "none"}', {Owner.BoneNames.Count} bone names)");
+            + $"({mesh}; skeleton ref {SkeletonRefText()}, {Owner.Bones.Count} bone slots, first '{first?.SlotName.Value ?? "none"}', {Owner.BoneNames.Count} bone names{rig})");
     }
 
     private string SkeletonRefText()
@@ -2590,12 +2596,18 @@ public partial class SkinnedMeshHook : ComponentHook<SkinnedMeshRenderer>, ILodR
             if (!ReferenceEquals(shadow.GetSurfaceOverrideMaterial(surface), material))
                 shadow.SetSurfaceOverrideMaterial(surface, material);
         }
+        // a twin made after the last apply takes the overlay slot as well, the shadow copy only the body's own pass
+        if (!ReferenceEquals(twin.MaterialOverlay, _meshInstance.MaterialOverlay))
+            twin.MaterialOverlay = _meshInstance.MaterialOverlay;
+        if (!ReferenceEquals(shadow.MaterialOverlay, _extraOverlay))
+            shadow.MaterialOverlay = _extraOverlay;
 
         ApplyBlendShapeWeights();
     }
 
     public override void Destroy(bool destroyingWorld)
     {
+        ItemPasses.Forget(Owner);
         TextureStreaming.Unwear(this);
         if (_posedFrom != null)
         {

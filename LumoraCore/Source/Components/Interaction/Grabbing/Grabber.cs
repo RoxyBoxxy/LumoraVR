@@ -22,7 +22,7 @@ public class Grabber : Component
     // DISPENSE REQUESTS
     // only the hands own user writes, only the authority acts, at most 10 a second per hand -xlinka
     [NonPersistent]
-    public readonly SyncRef<GrabSpawner> DispenseFrom = new();
+    public readonly SyncRef<GrabSpawnerBase> DispenseFrom = new();
 
     [NonPersistent]
     public readonly Sync<int> DispenseCount = new();
@@ -53,6 +53,21 @@ public class Grabber : Component
     internal static bool IsHolderSlot(Slot? slot)
         => slot?.Parent?.GetComponent<Grabber>() is { } hand
             && (ReferenceEquals(slot, hand._holderSlot) || slot.Name.Value == "Holder");
+
+    // where this hand holds things on any machine, other machines find the synced Holder child
+    internal Slot? HeldAt => ReferenceEquals(OwningUser, World?.LocalUser) ? HolderSlot : Slot?.FindChild("Holder", false) ?? Slot;
+
+    // parts this hand holds in place on someone, moved after it on every machine
+    private List<Grabbable>? _inPlace;
+
+    internal void HoldInPlace(Grabbable part)
+    {
+        _inPlace ??= new List<Grabbable>(1);
+        if (!_inPlace.Contains(part))
+            _inPlace.Add(part);
+    }
+
+    internal void LetGoInPlace(Grabbable part) => _inPlace?.Remove(part);
 
     public User? OwningUser => Slot?.ActiveUser;
 
@@ -477,6 +492,15 @@ public class Grabber : Component
         base.OnLateUpdate(delta);
         if (_scaleReference is { IsDestroyed: false } partner && partner.HolderSlot is { IsRemoved: false } holder && SharesHold(partner))
             ShareHold(partner, holder);
+        // a part can drop out of the list while following, walk a copy
+        if (_inPlace is { Count: > 0 } held)
+        {
+            foreach (var part in held.ToArray())
+            {
+                if (!part.FollowHand(this))
+                    held.Remove(part);
+            }
+        }
     }
 
     public void NoteScaleAssist()
@@ -496,12 +520,18 @@ public class Grabber : Component
         SampleHeldMotion();
         UpdateScaleReference();
         UpdatePhysicsHolds();
-        if (World?.IsAuthority == true && DispenseCount.Value != _dispenseSeen)
-            ServeDispense();
+        // the authority serves the world's dispensers, a wearer's machine the ones they wear
+        if (DispenseCount.Value != _dispenseSeen)
+        {
+            if (World?.IsAuthority == true || DispenseFrom.Target is { IsDestroyed: false } asked && asked.ServesHere(this))
+                ServeDispense();
+            else
+                _dispenseSeen = DispenseCount.Value;
+        }
     }
 
     // same grip requesting twice, touch grab then laser, sends one request
-    internal void RequestDispense(GrabSpawner spawner)
+    internal void RequestDispense(GrabSpawnerBase spawner)
     {
         double now = World?.Time.TotalTime ?? 0d;
         if (_awaitingDispense && !_dispenseLetGo && ReferenceEquals(DispenseFrom.Target, spawner) && now - _requestedAt < 0.5)
@@ -525,6 +555,18 @@ public class Grabber : Component
             return;
         _lastServed = now;
         spawner.DispenseFor(this);
+    }
+
+    // the copy a wearer's machine made for this hand off the wearer's own dispenser, taken here like a plain grab
+    internal bool TakeDispensed(GrabSpawnerBase spawner, Grabbable copy)
+    {
+        double now = World?.Time.TotalTime ?? 0d;
+        if (!_awaitingDispense || now - _requestedAt > DispenseWait || !ReferenceEquals(DispenseFrom.Target, spawner))
+            return false;
+        bool letGo = _dispenseLetGo;
+        _awaitingDispense = false;
+        _dispenseLetGo = false;
+        return !letGo && TryGrab(copy);
     }
 
     internal bool Adopt(IGrabbable grabbable)
@@ -814,12 +856,18 @@ public class Grabber : Component
             _dispenseLetGo = true;
         // Release callbacks can grab another item. Leave those new grips in the hand.
         var released = new List<IGrabbable>(_grabbed);
+        int letGo = 0;
         for (int i = released.Count - 1; i >= 0; i--)
         {
-            if (!ReleaseHeld(released[i]))
+            // a part held in place on someone goes back on them, nothing drops it anywhere
+            bool inPlace = released[i] is Grabbable { HeldInPlace: true };
+            bool let = ReleaseHeld(released[i]);
+            if (let)
+                letGo++;
+            if (!let || inPlace)
                 released.RemoveAt(i);
         }
-        if (released.Count > 0)
+        if (letGo > 0)
             Pulse(TouchHaptics.Light);
         InformOfReleasedObjects(released);
         if (!IsHoldingObjects)

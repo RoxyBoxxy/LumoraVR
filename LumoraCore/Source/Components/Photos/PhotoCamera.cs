@@ -120,6 +120,7 @@ public class PhotoCamera : Component
     private int _leftOutSignature = -1;
 
     private Chirality _claimed = Chirality.None;
+    private bool _shutterOnClick;
     private bool _busy;
     private double _countdownEnds = -1;
     private PhotoShape _countdownShape;
@@ -837,13 +838,15 @@ public class PhotoCamera : Component
         Paint(lensSlot, lens, new colorHDR(0.03f, 0.03f, 0.035f, 1f), 0.9f);
 
         var screenSlot = _bodyParts.AddLocalSlot("Screen");
+        // a quad reads from +Z, the side the renderer calls its back, so no half turn and Front culling, or the back of
+        // the camera shows the lens's view mirrored -xlinka
         screenSlot.LocalPosition.Value = new float3(0f, 0f, BodyDepth * 0.5f + 0.0008f);
-        screenSlot.LocalRotation.Value = floatQ.AxisAngle(float3.Up, MathF.PI);
         var screen = screenSlot.AttachComponent<QuadMesh>();
         screen.Size.Value = new float2(BodyWidth * 0.86f, BodyWidth * 0.86f / Aspect);
         var screenRenderer = screenSlot.AttachComponent<MeshRenderer>();
         screenRenderer.Mesh.Target = screen;
         _screenMaterial = screenSlot.AttachComponent<UnlitMaterial>();
+        _screenMaterial.Culling.Value = Culling.Front;
         _screenMaterial.BaseColor.Value = _feedTexture != null ? colorHDR.White : new colorHDR(0.02f, 0.02f, 0.025f, 1f);
         if (_feedTexture != null)
             _screenMaterial.BaseTexture.Target = _feedTexture;
@@ -961,9 +964,17 @@ public class PhotoCamera : Component
         var me = World?.LocalUser;
         var grabber = Slot.GetComponent<Grabbable>()?.Grabber;
         var side = Chirality.None;
+        HandTool? holding = null;
         if (grabber != null && grabber.Slot?.ActiveUserRoot?.ActiveUser is { } holder && ReferenceEquals(holder, me) && MayOperate(me)
             && !Placed)
-            side = grabber.Slot.GetComponentInParents<HandTool>()?.Side.Value ?? Chirality.None;
+        {
+            holding = grabber.Slot.GetComponentInParents<HandTool>();
+            side = holding?.Side.Value ?? Chirality.None;
+        }
+        // carried on the beam and being turned the hand goes back to the tool, its press straightens the camera. in the
+        // hand the stick click is the timer on some controllers and the shutter stays the cameras
+        if (holding is { IsHoldingObjectsWithLaser: true } && LaserCarry.TurnsHeld(input, side))
+            side = Chirality.None;
         if (input != null && side != _claimed)
         {
             if (_claimed != Chirality.None)
@@ -974,13 +985,27 @@ public class PhotoCamera : Component
         }
         // the trigger is dead on the hand the simple menu rides
         if (input == null || side == Chirality.None || input.MenuHand == side)
+        {
+            _shutterOnClick = false;
             return;
+        }
         var hand = input.Actions?.Interaction(side);
         if (hand == null)
             return;
         var shape = CameraDirector.Local?.HandShape ?? PhotoShape.Flat;
-        if (hand.Primary.Pressed)
+        // on the beam in a headset the shutter waits for the trigger's click like any carried load, a stick click by
+        // then hands the hand back and that click straightens the camera instead
+        if (hand.Primary.Pressed && holding is { IsHoldingObjectsWithLaser: true } && LaserCarry.AlignWaitsForClick(input, side))
+            _shutterOnClick = true;
+        else if (hand.Primary.Pressed)
             Capture(shape, CameraDirector.Local?.SpawnPhotosInWorld ?? true);
+        else if (_shutterOnClick && !hand.Primary.Held)
+            _shutterOnClick = false;
+        else if (_shutterOnClick && hand.Primary.DeepHeld)
+        {
+            _shutterOnClick = false;
+            Capture(shape, CameraDirector.Local?.SpawnPhotosInWorld ?? true);
+        }
         else if (hand.Secondary.Pressed)
             StartCountdown(shape, EngineSettings.PhotoTimerSeconds);
     }

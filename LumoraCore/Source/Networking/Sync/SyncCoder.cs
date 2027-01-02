@@ -65,10 +65,14 @@ public static class SyncCoder
         [typeof(float4x4)] = (w, v) => EncodeMatrix(w, (float4x4)v),
         [typeof(float3x3)] = (w, v) => EncodeMatrix3(w, (float3x3)v),
         [typeof(float3?)] = (w, v) => EncodeNullableFloat3(w, (float3?)v),
+        [typeof(colorHDR?)] = (w, v) => EncodeNullableColorHDR(w, (colorHDR?)v),
         [typeof(BodyNode)] = (w, v) => w.Write((int)(BodyNode)v),
         [typeof(BodyNode?)] = (w, v) => EncodeNullableBodyNode(w, (BodyNode?)v),
         [typeof(float?)] = (w, v) => EncodeNullableFloat(w, (float?)v),
         [typeof(int?)] = (w, v) => EncodeNullableInt(w, (int?)v),
+        [typeof(Components.BloomBlend?)] = (w, v) => EncodeNullableBloomBlend(w, (Components.BloomBlend?)v),
+        [typeof(bool?)] = (w, v) => EncodeNullableBool(w, (bool?)v),
+        [typeof(float2?)] = (w, v) => EncodeNullableFloat2(w, (float2?)v),
         [typeof(object)] = (w, v) => EncodeObject(w, v),
     };
 
@@ -122,10 +126,14 @@ public static class SyncCoder
         [typeof(float4x4)] = r => DecodeMatrix(r),
         [typeof(float3x3)] = r => DecodeMatrix3(r),
         [typeof(float3?)] = r => DecodeNullableFloat3(r)!,
+        [typeof(colorHDR?)] = r => DecodeNullableColorHDR(r)!,
         [typeof(BodyNode)] = r => (BodyNode)r.ReadInt32(),
         [typeof(BodyNode?)] = r => DecodeNullableBodyNode(r)!,
         [typeof(float?)] = r => DecodeNullableFloat(r)!,
         [typeof(int?)] = r => DecodeNullableInt(r)!,
+        [typeof(Components.BloomBlend?)] = r => DecodeNullableBloomBlend(r)!,
+        [typeof(bool?)] = r => DecodeNullableBool(r)!,
+        [typeof(float2?)] = r => DecodeNullableFloat2(r)!,
         [typeof(object)] = r => DecodeObject(r),
     };
 
@@ -160,6 +168,10 @@ public static class SyncCoder
         [typeof(BodyNode)] = BodyNode.NONE,
         [typeof(BodyNode?)] = null!,
         [typeof(float?)] = null!,
+        [typeof(colorHDR?)] = null!,
+        [typeof(Components.BloomBlend?)] = null!,
+        [typeof(bool?)] = null!,
+        [typeof(float2?)] = null!,
         [typeof(object)] = null!,
     };
 
@@ -472,6 +484,26 @@ public static class SyncCoder
         }
     }
 
+    // the post effect colours, a filter or lift left unset carries no colour at all
+    private static void EncodeNullableColorHDR(BinaryWriter writer, colorHDR? value)
+    {
+        writer.Write(value.HasValue);
+        if (value is { } c)
+        {
+            writer.Write(c.r);
+            writer.Write(c.g);
+            writer.Write(c.b);
+            writer.Write(c.a);
+        }
+    }
+
+    private static colorHDR? DecodeNullableColorHDR(BinaryReader reader)
+    {
+        if (!reader.ReadBoolean())
+            return null;
+        return new colorHDR(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
+    }
+
     private static float3? DecodeNullableFloat3(BinaryReader reader)
     {
         if (!reader.ReadBoolean())
@@ -488,6 +520,42 @@ public static class SyncCoder
             writer.Write((int)value.GetValueOrDefault());
         }
     }
+
+    // a BloomEffect's Blend, a nullable enum with no coder would go out as an empty marker
+    private static void EncodeNullableBloomBlend(BinaryWriter writer, Components.BloomBlend? value)
+    {
+        writer.Write(value.HasValue);
+        if (value.HasValue)
+            writer.Write((int)value.GetValueOrDefault());
+    }
+
+    private static Components.BloomBlend? DecodeNullableBloomBlend(BinaryReader reader)
+        => reader.ReadBoolean() ? (Components.BloomBlend)reader.ReadInt32() : null;
+
+    // post effect switches and a vignette's centre, unset is a real value for them
+    private static void EncodeNullableBool(BinaryWriter writer, bool? value)
+    {
+        writer.Write(value.HasValue);
+        if (value.HasValue)
+            writer.Write(value.GetValueOrDefault());
+    }
+
+    private static bool? DecodeNullableBool(BinaryReader reader)
+        => reader.ReadBoolean() ? reader.ReadBoolean() : null;
+
+    private static void EncodeNullableFloat2(BinaryWriter writer, float2? value)
+    {
+        writer.Write(value.HasValue);
+        if (value.HasValue)
+        {
+            var v = value.GetValueOrDefault();
+            writer.Write(v.x);
+            writer.Write(v.y);
+        }
+    }
+
+    private static float2? DecodeNullableFloat2(BinaryReader reader)
+        => reader.ReadBoolean() ? new float2(reader.ReadSingle(), reader.ReadSingle()) : null;
 
     private static BodyNode? DecodeNullableBodyNode(BinaryReader reader)
     {
